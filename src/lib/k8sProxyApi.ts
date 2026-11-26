@@ -1,0 +1,566 @@
+const K8S_PROXY_BASE = '/headlamp/clusters/main';
+
+export interface K8sObjectMeta {
+  name: string;
+  namespace?: string;
+  uid?: string;
+  creationTimestamp?: string;
+  labels?: Record<string, string>;
+  annotations?: Record<string, string>;
+  managedFields?: unknown;
+}
+
+export interface K8sRawResource {
+  apiVersion?: string;
+  kind?: string;
+  metadata: K8sObjectMeta;
+  spec?: Record<string, unknown>;
+  status?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface K8sPodRow {
+  uid: string;
+  name: string;
+  namespace: string;
+  phase: string;
+  displayStatus: string;
+  isHealthy: boolean;
+  isAbnormal: boolean;
+  readyCount: number;
+  totalContainers: number;
+  restarts: number;
+  nodeName: string;
+  podIP: string;
+  images: string[];
+  containers: string[];
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sDeploymentRow {
+  uid: string;
+  name: string;
+  namespace: string;
+  desired: number;
+  ready: number;
+  updated: number;
+  available: number;
+  isHealthy: boolean;
+  images: string[];
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sNodeRow {
+  uid: string;
+  name: string;
+  ready: boolean;
+  roles: string;
+  version: string;
+  internalIP: string;
+  osImage: string;
+  cpuCapacity: string;
+  memoryCapacity: string;
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sServiceRow {
+  uid: string;
+  kind: 'Service' | 'Ingress';
+  name: string;
+  namespace: string;
+  type: string;
+  clusterIP: string;
+  endpointsInfo: string;
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sEventRow {
+  uid: string;
+  namespace: string;
+  type: 'Normal' | 'Warning' | string;
+  reason: string;
+  objectRef: string;
+  message: string;
+  count: number;
+  lastTimestamp: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sNamespaceRow {
+  uid: string;
+  name: string;
+  phase: string;
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface ClusterResourcesSnapshot {
+  pods: K8sPodRow[];
+  deployments: K8sDeploymentRow[];
+  nodes: K8sNodeRow[];
+  services: K8sServiceRow[];
+  events: K8sEventRow[];
+  namespaces: K8sNamespaceRow[];
+  available: boolean;
+  fetchedAt: number;
+  error?: string;
+}
+
+export type ClusterResourceTab =
+  | 'pods'
+  | 'deployments'
+  | 'nodes'
+  | 'network'
+  | 'events'
+  | 'namespaces';
+
+export interface ClusterDeepLinkTarget {
+  tab: ClusterResourceTab;
+  namespace?: string;
+  inspect?: {
+    kind: 'Pod' | 'Deployment' | 'Node' | 'Service' | 'Ingress';
+    namespace?: string;
+    name: string;
+  };
+}
+
+export function formatK8sAge(iso?: string, nowMs = Date.now()): string {
+  if (!iso) return '--';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '--';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+export function formatK8sMemory(raw?: string): string {
+  if (!raw) return '--';
+  const ki = raw.match(/^(\d+)Ki$/);
+  if (ki) {
+    const gib = Number(ki[1]) / (1024 * 1024);
+    return `${gib.toFixed(1)} GiB`;
+  }
+  const mi = raw.match(/^(\d+)Mi$/);
+  if (mi) {
+    const gib = Number(mi[1]) / 1024;
+    return `${gib.toFixed(1)} GiB`;
+  }
+  return raw;
+}
+
+export function stripManagedFields(raw: K8sRawResource): Record<string, unknown> {
+  const metaCopy = { ...raw.metadata };
+  delete metaCopy.managedFields;
+  return {
+    ...raw,
+    metadata: metaCopy,
+  };
+}
+
+export function parsePodRow(raw: K8sRawResource): K8sPodRow {
+  const spec = (raw.spec || {}) as {
+    nodeName?: string;
+    containers?: Array<{ name?: string; image?: string }>;
+  };
+  const status = (raw.status || {}) as {
+    phase?: string;
+    podIP?: string;
+    containerStatuses?: Array<{
+      name?: string;
+      ready?: boolean;
+      restartCount?: number;
+      state?: {
+        waiting?: { reason?: string };
+        terminated?: { reason?: string };
+      };
+    }>;
+  };
+
+  const containersSpec = Array.isArray(spec.containers) ? spec.containers : [];
+  const cStatuses = Array.isArray(status.containerStatuses) ? status.containerStatuses : [];
+  const totalContainers = containersSpec.length || cStatuses.length || 1;
+  const readyCount = cStatuses.filter((c) => c.ready).length;
+  const restarts = cStatuses.reduce((sum, c) => sum + (c.restartCount || 0), 0);
+
+  const phase = status.phase || 'Unknown';
+  let waitingOrTermReason = '';
+  for (const cs of cStatuses) {
+    if (cs.state?.waiting?.reason) {
+      waitingOrTermReason = cs.state.waiting.reason;
+      break;
+    }
+    if (cs.state?.terminated?.reason && phase !== 'Succeeded') {
+      waitingOrTermReason = cs.state.terminated.reason;
+      break;
+    }
+  }
+
+  const displayStatus = waitingOrTermReason || phase;
+  const isHealthy =
+    (phase === 'Running' && readyCount === totalContainers && !waitingOrTermReason) ||
+    phase === 'Succeeded';
+  const isAbnormal = !isHealthy;
+
+  return {
+    uid: raw.metadata.uid || `${raw.metadata.namespace}/${raw.metadata.name}`,
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    phase,
+    displayStatus,
+    isHealthy,
+    isAbnormal,
+    readyCount,
+    totalContainers,
+    restarts,
+    nodeName: spec.nodeName || '-',
+    podIP: status.podIP || '-',
+    images: containersSpec.map((c) => c.image || '').filter(Boolean),
+    containers: containersSpec.map((c) => c.name || 'main').filter(Boolean),
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parseDeploymentRow(raw: K8sRawResource): K8sDeploymentRow {
+  const spec = (raw.spec || {}) as {
+    replicas?: number;
+    template?: { spec?: { containers?: Array<{ image?: string }> } };
+  };
+  const status = (raw.status || {}) as {
+    readyReplicas?: number;
+    updatedReplicas?: number;
+    availableReplicas?: number;
+    unavailableReplicas?: number;
+  };
+  const desired = spec.replicas ?? 1;
+  const ready = status.readyReplicas ?? 0;
+  const updated = status.updatedReplicas ?? 0;
+  const available = status.availableReplicas ?? 0;
+  const unavailable = status.unavailableReplicas ?? 0;
+  const containers = spec.template?.spec?.containers || [];
+
+  return {
+    uid: raw.metadata.uid || `${raw.metadata.namespace}/${raw.metadata.name}`,
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    desired,
+    ready,
+    updated,
+    available,
+    isHealthy: unavailable === 0 && ready >= desired,
+    images: containers.map((c) => c.image || '').filter(Boolean),
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parseNodeRow(raw: K8sRawResource): K8sNodeRow {
+  const status = (raw.status || {}) as {
+    conditions?: Array<{ type?: string; status?: string }>;
+    addresses?: Array<{ type?: string; address?: string }>;
+    nodeInfo?: { kubeletVersion?: string; osImage?: string };
+    capacity?: { cpu?: string; memory?: string };
+  };
+  const labels = raw.metadata.labels || {};
+  const roleKeys = Object.keys(labels)
+    .filter((k) => k.startsWith('node-role.kubernetes.io/'))
+    .map((k) => k.replace('node-role.kubernetes.io/', ''));
+  const readyCond = (status.conditions || []).find((c) => c.type === 'Ready');
+  const ipAddr = (status.addresses || []).find((a) => a.type === 'InternalIP')?.address || '-';
+
+  return {
+    uid: raw.metadata.uid || raw.metadata.name,
+    name: raw.metadata.name,
+    ready: readyCond?.status === 'True',
+    roles: roleKeys.length > 0 ? roleKeys.join(', ') : 'worker',
+    version: status.nodeInfo?.kubeletVersion || '-',
+    internalIP: ipAddr,
+    osImage: status.nodeInfo?.osImage || '-',
+    cpuCapacity: status.capacity?.cpu ? `${status.capacity.cpu} vCPU` : '-',
+    memoryCapacity: formatK8sMemory(status.capacity?.memory),
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parseServiceRow(raw: K8sRawResource): K8sServiceRow {
+  const spec = (raw.spec || {}) as {
+    type?: string;
+    clusterIP?: string;
+    ports?: Array<{ port?: number; targetPort?: number | string; protocol?: string; nodePort?: number }>;
+  };
+  const ports = (spec.ports || [])
+    .map((p) =>
+      p.nodePort
+        ? `${p.port}:${p.nodePort}/${p.protocol || 'TCP'}`
+        : `${p.port}/${p.protocol || 'TCP'}`,
+    )
+    .join(', ');
+
+  return {
+    uid: raw.metadata.uid || `svc-${raw.metadata.namespace}/${raw.metadata.name}`,
+    kind: 'Service',
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    type: spec.type || 'ClusterIP',
+    clusterIP: spec.clusterIP || '-',
+    endpointsInfo: ports || '-',
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parseIngressRow(raw: K8sRawResource): K8sServiceRow {
+  const spec = (raw.spec || {}) as {
+    ingressClassName?: string;
+    rules?: Array<{
+      host?: string;
+      http?: { paths?: Array<{ path?: string; backend?: { service?: { name?: string } } }> };
+    }>;
+  };
+  const rulesSummary = (spec.rules || [])
+    .flatMap((r) =>
+      (r.http?.paths || []).map(
+        (p) => `${r.host || '*'}${p.path || '/'} → ${p.backend?.service?.name || '?'}`,
+      ),
+    )
+    .join(' · ');
+
+  return {
+    uid: raw.metadata.uid || `ing-${raw.metadata.namespace}/${raw.metadata.name}`,
+    kind: 'Ingress',
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    type: spec.ingressClassName || 'Ingress',
+    clusterIP: '-',
+    endpointsInfo: rulesSummary || '/',
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parseEventRow(raw: K8sRawResource): K8sEventRow {
+  const involved = (raw.involvedObject || {}) as { kind?: string; name?: string };
+  const lastTs =
+    (typeof raw.lastTimestamp === 'string' && raw.lastTimestamp) ||
+    (typeof raw.eventTime === 'string' && raw.eventTime) ||
+    raw.metadata.creationTimestamp ||
+    '';
+
+  return {
+    uid: raw.metadata.uid || `${raw.metadata.namespace}/${raw.metadata.name}`,
+    namespace: raw.metadata.namespace || 'default',
+    type: typeof raw.type === 'string' ? raw.type : 'Normal',
+    reason: typeof raw.reason === 'string' ? raw.reason : 'Event',
+    objectRef: involved.kind && involved.name ? `${involved.kind}/${involved.name}` : '-',
+    message: typeof raw.message === 'string' ? raw.message : '',
+    count: typeof raw.count === 'number' ? raw.count : 1,
+    lastTimestamp: lastTs,
+    raw,
+  };
+}
+
+/**
+ * Parses legacy Headlamp-style deep link paths (e.g. "/c/main/pods/biz-test/demo-biz-xxx",
+ * "/c/main/pods?namespaces=kagent", "/c/main/deployments/biz-test/demo-biz", "/c/main/nodes")
+ * into native KubeSight ClusterResourcesPage state.
+ */
+export function parseClusterDeepLink(path?: string): ClusterDeepLinkTarget {
+  if (!path) return { tab: 'pods' };
+  const [rawPath, rawSearch = ''] = path.split('?');
+  const cleaned = rawPath
+    .replace(/^\/headlamp\/?/, '/')
+    .replace(/^\/c\/[^/]+\/?/, '')
+    .replace(/^\/+|\/+$/g, '');
+
+  const segs = cleaned
+    .split('/')
+    .filter(Boolean)
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    });
+
+  let nsQuery: string | undefined;
+  if (rawSearch) {
+    try {
+      const p = new URLSearchParams(rawSearch);
+      nsQuery = p.get('namespaces') || undefined;
+    } catch {
+      // ignore invalid query
+    }
+  }
+
+  const head = (segs[0] || '').toLowerCase();
+  if (head === 'deployments' || head === 'workloads') {
+    if (segs.length >= 3) {
+      return {
+        tab: 'deployments',
+        namespace: segs[1],
+        inspect: { kind: 'Deployment', namespace: segs[1], name: segs[2] },
+      };
+    }
+    return { tab: 'deployments', namespace: nsQuery };
+  }
+  if (head === 'pods') {
+    if (segs.length >= 3) {
+      return {
+        tab: 'pods',
+        namespace: segs[1],
+        inspect: { kind: 'Pod', namespace: segs[1], name: segs[2] },
+      };
+    }
+    return { tab: 'pods', namespace: nsQuery };
+  }
+  if (head === 'nodes') {
+    if (segs.length >= 2) {
+      return { tab: 'nodes', inspect: { kind: 'Node', name: segs[1] } };
+    }
+    return { tab: 'nodes' };
+  }
+  if (head === 'services' || head === 'ingresses') {
+    if (segs.length >= 3) {
+      return {
+        tab: 'network',
+        namespace: segs[1],
+        inspect: {
+          kind: head === 'ingresses' ? 'Ingress' : 'Service',
+          namespace: segs[1],
+          name: segs[2],
+        },
+      };
+    }
+    return { tab: 'network', namespace: nsQuery };
+  }
+  if (head === 'events') {
+    return { tab: 'events', namespace: nsQuery };
+  }
+  if (head === 'namespaces') {
+    if (segs.length >= 2) {
+      return { tab: 'pods', namespace: segs[1] };
+    }
+    return { tab: 'namespaces' };
+  }
+  return { tab: 'pods', namespace: nsQuery };
+}
+
+async function fetchK8sList(apiPath: string): Promise<K8sRawResource[]> {
+  const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const json = (await res.json()) as { items?: K8sRawResource[] };
+  return Array.isArray(json.items) ? json.items : [];
+}
+
+export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot> {
+  const [podsRes, deploysRes, nodesRes, svcsRes, ingsRes, eventsRes, nsRes] =
+    await Promise.allSettled([
+      fetchK8sList('/api/v1/pods'),
+      fetchK8sList('/apis/apps/v1/deployments'),
+      fetchK8sList('/api/v1/nodes'),
+      fetchK8sList('/api/v1/services'),
+      fetchK8sList('/apis/networking.k8s.io/v1/ingresses'),
+      fetchK8sList('/api/v1/events'),
+      fetchK8sList('/api/v1/namespaces'),
+    ]);
+
+  const anyOk = [podsRes, deploysRes, nodesRes, nsRes].some((r) => r.status === 'fulfilled');
+  if (!anyOk) {
+    return {
+      pods: [],
+      deployments: [],
+      nodes: [],
+      services: [],
+      events: [],
+      namespaces: [],
+      available: false,
+      fetchedAt: Date.now(),
+      error: '无法连接集群资源网关 (/headlamp/clusters/main)，请确认 headlamp 服务处于 Running 状态。',
+    };
+  }
+
+  const pods = (podsRes.status === 'fulfilled' ? podsRes.value : [])
+    .map(parsePodRow)
+    .sort((a, b) => {
+      if (a.isAbnormal !== b.isAbnormal) return a.isAbnormal ? -1 : 1;
+      if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
+      return a.name.localeCompare(b.name);
+    });
+
+  const deployments = (deploysRes.status === 'fulfilled' ? deploysRes.value : [])
+    .map(parseDeploymentRow)
+    .sort((a, b) => {
+      if (a.isHealthy !== b.isHealthy) return a.isHealthy ? 1 : -1;
+      if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
+      return a.name.localeCompare(b.name);
+    });
+
+  const nodes = (nodesRes.status === 'fulfilled' ? nodesRes.value : []).map(parseNodeRow);
+
+  const services: K8sServiceRow[] = [
+    ...(ingsRes.status === 'fulfilled' ? ingsRes.value : []).map(parseIngressRow),
+    ...(svcsRes.status === 'fulfilled' ? svcsRes.value : []).map(parseServiceRow),
+  ].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'Ingress' ? -1 : 1;
+    if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
+    return a.name.localeCompare(b.name);
+  });
+
+  const events = (eventsRes.status === 'fulfilled' ? eventsRes.value : [])
+    .map(parseEventRow)
+    .sort((a, b) => {
+      const ta = Date.parse(a.lastTimestamp) || 0;
+      const tb = Date.parse(b.lastTimestamp) || 0;
+      return tb - ta;
+    });
+
+  const namespaces = (nsRes.status === 'fulfilled' ? nsRes.value : [])
+    .map((raw) => ({
+      uid: raw.metadata.uid || raw.metadata.name,
+      name: raw.metadata.name,
+      phase: ((raw.status || {}) as { phase?: string }).phase || 'Active',
+      createdAt: raw.metadata.creationTimestamp || '',
+      raw,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  return {
+    pods,
+    deployments,
+    nodes,
+    services,
+    events,
+    namespaces,
+    available: true,
+    fetchedAt: Date.now(),
+  };
+}
+
+export async function fetchPodLogs(
+  namespace: string,
+  podName: string,
+  container?: string,
+  tailLines = 200,
+): Promise<string> {
+  const params = new URLSearchParams({ tailLines: String(tailLines) });
+  if (container) params.set('container', container);
+  const url = `${K8S_PROXY_BASE}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/log?${params.toString()}`;
+  const res = await fetch(url, { cache: 'no-store' });
+  const text = await res.text().catch(() => '');
+  if (!res.ok) {
+    throw new Error(text || `拉取容器日志失败 (HTTP ${res.status})`);
+  }
+  return text || '（当前容器暂无日志输出）';
+}

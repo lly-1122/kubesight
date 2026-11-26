@@ -1,0 +1,384 @@
+# KubeSight Alert Dispatcher & Fault Drill Sandbox Controller
+# - Receives Alertmanager webhooks (/alert) -> deduplicates -> invokes kagent auto-ops-agent via A2A
+# - Exposes recent alert dispatch history (/alerts) to KubeSight Overview
+# - Provides sandboxed fault drill API (/drill/status, /drill/trigger) scoped by RBAC strictly to biz-test/demo-biz
+# - Optional Telegram notification via Secret `kagent-telegram` (optional: true)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alert-dispatcher-code
+  namespace: kagent
+data:
+  dispatcher.py: |
+    import collections, json, os, ssl, threading, time, urllib.request, urllib.parse, uuid
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    KAGENT_A2A_URL = os.getenv("KAGENT_A2A_URL", "http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/auto-ops-agent/")
+    COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "300"))
+    TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "")
+    KUBESIGHT_URL = os.getenv("KUBESIGHT_URL", "").strip().rstrip("/") or "http://localhost"
+
+    K8S_API = "https://kubernetes.default.svc.cluster.local"
+    SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    DRILL_NS = os.getenv("DRILL_NAMESPACE", "biz-test")
+    DRILL_DEPLOY = os.getenv("DRILL_DEPLOYMENT", "demo-biz")
+
+    seen_lock = threading.Lock()
+    seen_alerts = {}
+    history_lock = threading.Lock()
+    alert_history = collections.deque(maxlen=100)
+
+    def _clean_field(mapping, key, default=""):
+        val = mapping.get(key)
+        if val is None:
+            return default
+        text = str(val).strip()
+        return text if text else default
+
+    def should_dispatch(fp):
+        now = time.time()
+        with seen_lock:
+            last = seen_alerts.get(fp, 0)
+            if now - last < COOLDOWN_SECONDS:
+                return False
+            seen_alerts[fp] = now
+            return True
+
+    def k8s_request(method, path, body_obj=None, content_type="application/json"):
+        with open(SA_TOKEN_PATH, "r", encoding="utf-8") as f:
+            token = f.read().strip()
+        ctx = ssl.create_default_context(cafile=SA_CA_PATH)
+        data = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(K8S_API + path, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+
+    def get_drill_status():
+        dep = k8s_request("GET", f"/apis/apps/v1/namespaces/{DRILL_NS}/deployments/{DRILL_DEPLOY}")
+        pods_resp = k8s_request("GET", f"/api/v1/namespaces/{DRILL_NS}/pods?labelSelector=app%3D{DRILL_DEPLOY}")
+        containers = (((dep.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+        image = containers[0].get("image", "") if containers else ""
+        st = dep.get("status") or {}
+        pod_list = []
+        for item in (pods_resp.get("items") or []):
+            meta = item.get("metadata") or {}
+            pst = item.get("status") or {}
+            cstatuses = pst.get("containerStatuses") or []
+            waiting_reason = None
+            ready = False
+            restarts = 0
+            if cstatuses:
+                cs = cstatuses[0]
+                ready = bool(cs.get("ready"))
+                restarts = int(cs.get("restartCount") or 0)
+                state_obj = cs.get("state") or {}
+                if "waiting" in state_obj:
+                    waiting_reason = (state_obj["waiting"] or {}).get("reason")
+            pod_list.append({
+                "name": meta.get("name", ""),
+                "phase": pst.get("phase", "Unknown"),
+                "ready": ready,
+                "waitingReason": waiting_reason,
+                "restarts": restarts,
+            })
+        return {
+            "ok": True,
+            "namespace": DRILL_NS,
+            "deployment": DRILL_DEPLOY,
+            "image": image,
+            "replicas": int(st.get("replicas") or 0),
+            "readyReplicas": int(st.get("readyReplicas") or 0),
+            "unavailableReplicas": int(st.get("unavailableReplicas") or 0),
+            "pods": pod_list,
+        }
+
+    def trigger_drill(action):
+        if action == "bad_image":
+            patch = {"spec": {"template": {"spec": {"containers": [{"name": "nginx", "image": "nginx:drill-broken-tag-999", "command": None}]}}}}
+            msg = f"已向 {DRILL_NS}/{DRILL_DEPLOY} 注入错误镜像 nginx:drill-broken-tag-999"
+        elif action == "crash_loop":
+            patch = {"spec": {"template": {"spec": {"containers": [{"name": "nginx", "image": "nginx:1.27-alpine", "command": ["/bin/sh", "-c", "echo '[FATAL] demo-biz config load failed: upstream redis connection refused' >&2; exit 1"]}]}}}}
+            msg = f"已向 {DRILL_NS}/{DRILL_DEPLOY} 注入启动崩溃脚本 (CrashLoopBackOff)"
+        elif action == "reset":
+            patch = {"spec": {"template": {"spec": {"containers": [{"name": "nginx", "image": "nginx:1.27-alpine", "command": None}]}}}}
+            msg = f"已恢复 {DRILL_NS}/{DRILL_DEPLOY} 为健康镜像 nginx:1.27-alpine"
+        else:
+            raise ValueError("unsupported drill action: " + str(action))
+
+        k8s_request(
+            "PATCH",
+            f"/apis/apps/v1/namespaces/{DRILL_NS}/deployments/{DRILL_DEPLOY}",
+            body_obj=patch,
+            content_type="application/strategic-merge-patch+json",
+        )
+        with seen_lock:
+            seen_alerts.clear()
+        time.sleep(2.2)
+        return {"ok": True, "action": action, "message": msg, "status": get_drill_status()}
+
+    def notify_tg(text):
+        if not TG_TOKEN or not TG_CHAT:
+            return
+        try:
+            url = "https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage"
+            data = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": text}).encode()
+            req = urllib.request.Request(url, data=data, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                print("[DISPATCHER] telegram " + str(r.status), flush=True)
+        except Exception as e:
+            print("[DISPATCHER] telegram error: " + str(e), flush=True)
+
+    def invoke_kagent(record, alert_text):
+        payload = {
+            "jsonrpc": "2.0",
+            "id": str(uuid.uuid4()),
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "kind": "message",
+                    "messageId": str(uuid.uuid4()),
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": alert_text}],
+                }
+            },
+        }
+        req = urllib.request.Request(
+            KAGENT_A2A_URL,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "X-User-Id": "admin@kagent.dev"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                body = resp.read().decode("utf-8", "replace")
+                print("[DISPATCHER] kagent resp (" + str(resp.status) + "): " + body[:800], flush=True)
+                try:
+                    obj = json.loads(body)
+                    res = obj.get("result") or {}
+                    ctx_id = res.get("contextId")
+                    state = (res.get("status") or {}).get("state")
+                    with history_lock:
+                        if ctx_id:
+                            record["session_id"] = ctx_id
+                        record["state"] = state or "done"
+                except Exception:
+                    with history_lock:
+                        record["state"] = "done"
+        except Exception as e:
+            print("[DISPATCHER] kagent call ended/exc: " + str(e), flush=True)
+            with history_lock:
+                record["state"] = "error"
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send_bytes(self, status, body, content_type, head_only=False):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def do_POST(self):
+            path = self.path.split("?")[0].rstrip("/") or "/"
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise ValueError("negative Content-Length")
+            except Exception:
+                self._send_bytes(400, b'{"error":"invalid content-length"}', "application/json; charset=utf-8")
+                return
+            raw = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else "{}"
+            try:
+                data = json.loads(raw)
+            except Exception:
+                self._send_bytes(400, b'{"error":"invalid json"}', "application/json; charset=utf-8")
+                return
+
+            if path == "/drill/trigger":
+                try:
+                    action = str((data or {}).get("action") or "").strip()
+                    result = trigger_drill(action)
+                    self._send_bytes(200, json.dumps(result, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                except Exception as e:
+                    err_body = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(500, err_body, "application/json; charset=utf-8")
+                return
+
+            if path != "/alert":
+                self._send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
+                return
+            if not isinstance(data, dict):
+                self._send_bytes(400, b'{"error":"payload must be object"}', "application/json; charset=utf-8")
+                return
+            alerts = data.get("alerts", [])
+            if not isinstance(alerts, list):
+                self._send_bytes(400, b'{"error":"alerts must be list"}', "application/json; charset=utf-8")
+                return
+            dispatched = 0
+            agent_name = KAGENT_A2A_URL.rstrip("/").split("/")[-1] or "auto-ops-agent"
+            for alert in alerts:
+                if not isinstance(alert, dict) or alert.get("status") != "firing":
+                    continue
+                labels = alert.get("labels") if isinstance(alert.get("labels"), dict) else {}
+                ann = alert.get("annotations") if isinstance(alert.get("annotations"), dict) else {}
+                alert_label = _clean_field(labels, "alertname", "UnknownAlert")
+                sev_label = _clean_field(labels, "severity", "warning")
+                ns_raw = _clean_field(labels, "namespace", "")
+                pod_raw = _clean_field(labels, "pod", "")
+                ns_label = ns_raw or "-"
+                pod_label = pod_raw or "-"
+                summary_raw = _clean_field(ann, "summary", "")
+                desc_raw = _clean_field(ann, "description", "")
+                fp = alert_label + "|" + ns_label + "|" + pod_label
+                if not should_dispatch(fp):
+                    print("[DISPATCHER] dedup " + fp, flush=True)
+                    continue
+                record = {
+                    "id": str(uuid.uuid4()),
+                    "timestamp": int(time.time()),
+                    "alertname": alert_label,
+                    "severity": sev_label,
+                    "namespace": ns_raw,
+                    "pod": pod_raw,
+                    "summary": summary_raw,
+                    "description": desc_raw,
+                    "agent": agent_name,
+                    "state": "dispatching",
+                    "session_id": None,
+                }
+                with history_lock:
+                    alert_history.append(record)
+                prompt = (
+                    "收到 Prometheus 告警，请立即自动取证与根因分析，输出精简结论，需要修改集群时发起人工审批：\n"
+                    "- 告警: " + alert_label + "\n"
+                    "- 级别: " + sev_label + "\n"
+                    "- 命名空间: " + ns_label + "\n"
+                    "- Pod: " + pod_label + "\n"
+                    "- 摘要: " + (summary_raw or "-") + "\n"
+                    "- 详情: " + (desc_raw or "-")
+                )
+                tg_text = (
+                    "🚨 KubeSight 收到告警 " + alert_label + " (" + ns_label + "/" + pod_label + ")"
+                    + "，已唤醒 " + agent_name + " 自动取证，请打开 KubeSight 审批：\n"
+                    + KUBESIGHT_URL + "/#/approvals"
+                )
+                threading.Thread(target=invoke_kagent, args=(record, prompt), daemon=True).start()
+                threading.Thread(target=notify_tg, args=(tg_text,), daemon=True).start()
+                dispatched += 1
+            body = json.dumps({"dispatched": dispatched}).encode("utf-8")
+            self._send_bytes(200, body, "application/json; charset=utf-8")
+
+        def _handle_get_or_head(self, head_only=False):
+            path = self.path.split("?")[0].rstrip("/") or "/"
+            if path == "/alerts":
+                with history_lock:
+                    items = list(reversed(alert_history))
+                body = json.dumps({"alerts": items, "cooldown_seconds": COOLDOWN_SECONDS}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(200, body, "application/json; charset=utf-8", head_only=head_only)
+                return
+            if path == "/drill/status":
+                try:
+                    st = get_drill_status()
+                    self._send_bytes(200, json.dumps(st, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", head_only=head_only)
+                except Exception as e:
+                    err = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(500, err, "application/json; charset=utf-8", head_only=head_only)
+                return
+            self._send_bytes(200, b"ok", "text/plain; charset=utf-8", head_only=head_only)
+
+        def do_GET(self):
+            self._handle_get_or_head(head_only=False)
+
+        def do_HEAD(self):
+            self._handle_get_or_head(head_only=True)
+
+        def log_message(self, *a):
+            pass
+
+    if __name__ == "__main__":
+        print("[DISPATCHER] Listening on :8000", flush=True)
+        ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alert-dispatcher
+  namespace: kagent
+  labels:
+    app: alert-dispatcher
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alert-dispatcher
+  template:
+    metadata:
+      labels:
+        app: alert-dispatcher
+    spec:
+      containers:
+        - name: dispatcher
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/dispatcher.py"]
+          ports:
+            - containerPort: 8000
+          env:
+            - name: KAGENT_A2A_URL
+              value: "http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/auto-ops-agent/"
+            - name: COOLDOWN_SECONDS
+              value: "300"
+            - name: KUBESIGHT_URL
+              value: "http://localhost"
+            # Optional Telegram notification (create Secret `kagent-telegram` to enable)
+            - name: TELEGRAM_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kagent-telegram
+                  key: TELEGRAM_BOT_TOKEN
+                  optional: true
+            - name: TELEGRAM_CHAT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: kagent-telegram
+                  key: TELEGRAM_CHAT_ID
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 20m
+              memory: 48Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: code
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: alert-dispatcher-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alert-dispatcher
+  namespace: kagent
+spec:
+  selector:
+    app: alert-dispatcher
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

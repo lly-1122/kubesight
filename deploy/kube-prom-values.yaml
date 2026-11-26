@@ -1,0 +1,29 @@
+# Helm values for kube-prometheus-stack
+# Routes Business.* alerts automatically to KubeSight alert-dispatcher -> kagent auto-ops-agent
+grafana:
+  enabled: false
+
+alertmanager:
+  config:
+    global:
+      resolve_timeout: 5m
+    receivers:
+      - name: "null"
+      - name: kagent-dispatcher
+        webhook_configs:
+          - send_resolved: false
+            url: http://alert-dispatcher.kagent.svc.cluster.local:8000/alert
+    route:
+      group_by:
+        - alertname
+        - namespace
+        - pod
+      group_interval: 2m
+      group_wait: 15s
+      receiver: "null"
+      repeat_interval: 15m
+      routes:
+        - continue: false
+          matchers:
+            - alertname =~ "Business.*"
+          receiver: kagent-dispatcher

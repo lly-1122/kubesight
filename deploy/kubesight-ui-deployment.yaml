@@ -1,0 +1,47 @@
+# Standard container-image Deployment for KubeSight UI (recommended for multi-node / production clusters)
+# 1. Build & push image: docker build -t <your-registry>/kubesight-ui:v1.0 . && docker push <your-registry>/kubesight-ui:v1.0
+# 2. Replace `image` below and apply: kubectl apply -f deploy/kubesight-ui-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubesight-ui
+  namespace: kagent
+  labels:
+    app: kubesight-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubesight-ui
+  template:
+    metadata:
+      labels:
+        app: kubesight-ui
+    spec:
+      containers:
+        - name: nginx
+          image: kubesight-ui:v1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+              readOnly: true
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: kubesight-ui-nginx
