@@ -68,6 +68,7 @@ const EMPTY_TELEMETRY: ClusterTelemetry = {
   nodesReady: null,
   nodesTotal: null,
   nodeLoad1: null,
+  nodes: [],
   podsRunning: null,
   podsAbnormal: null,
   restarts1h: null,
@@ -75,8 +76,14 @@ const EMPTY_TELEMETRY: ClusterTelemetry = {
   deploymentsTotal: null,
   deploymentsUnavailable: null,
   cpuPercent: null,
+  cpuCoresUsed: null,
+  cpuCoresTotal: null,
   memoryPercent: null,
+  memoryUsedBytes: null,
+  memoryTotalBytes: null,
   diskPercent: null,
+  diskUsedBytes: null,
+  diskTotalBytes: null,
   netRxBytesPerSec: null,
   netTxBytesPerSec: null,
   podPhases: { Running: 0, Succeeded: 0, Pending: 0, Failed: 0, Unknown: 0 },
@@ -121,6 +128,7 @@ export function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [telemetry, setTelemetry] = useState<ClusterTelemetry>(EMPTY_TELEMETRY);
   const [timeWindow, setTimeWindow] = useState<TimeRangeMinutes>(60);
+  const [nodeFilter, setNodeFilter] = useState<string>('ALL');
   const [rangeSeries, setRangeSeries] = useState<TelemetryRangeSeries>(EMPTY_RANGE);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -141,6 +149,10 @@ export function App() {
   const [clusterDeepLink, setClusterDeepLink] = useState<{ path?: string; nonce: number }>({
     nonce: 0,
   });
+  const [chatPrefill, setChatPrefill] = useState<{ text: string; nonce: number }>({
+    text: '',
+    nonce: 0,
+  });
   const [subagentModalId, setSubagentModalId] = useState<string | null>(null);
   const [subagentTasks, setSubagentTasks] = useState<A2ATask[]>([]);
   const [loadingSubagent, setLoadingSubagent] = useState(false);
@@ -157,6 +169,9 @@ export function App() {
   const activeTabRef = useRef<NavTab>(initialRoute.tab);
   const activeSessionIdRef = useRef<string | null>(null);
   const timeWindowRef = useRef<TimeRangeMinutes>(60);
+  const nodeFilterRef = useRef<string>('ALL');
+  const telemetryNodesRef = useRef<ClusterTelemetry['nodes']>([]);
+  const rangeReqIdRef = useRef(0);
   const agentsRef = useRef<AgentResponse[]>([]);
   const sessionsRef = useRef<Session[]>([]);
   const loadReqIdRef = useRef(0);
@@ -233,11 +248,43 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const handleChangeTimeWindow = useCallback((win: TimeRangeMinutes) => {
-    setTimeWindow(win);
-    timeWindowRef.current = win;
-    void fetchTelemetryRange(win).then(setRangeSeries);
+  const refreshRangeForScope = useCallback((win: TimeRangeMinutes, targetNodeName: string) => {
+    const reqId = ++rangeReqIdRef.current;
+    const nodes = telemetryNodesRef.current;
+    const matchedNode =
+      targetNodeName !== 'ALL'
+        ? nodes.find((n) => n.nodeName === targetNodeName) ?? {
+            nodeName: targetNodeName,
+            internalIP: '',
+            instance: '',
+          }
+        : null;
+    const includePeak = !matchedNode && nodes.length >= 2;
+    void fetchTelemetryRange(win, matchedNode, includePeak).then((next) => {
+      if (rangeReqIdRef.current === reqId) {
+        setRangeSeries(next);
+      }
+    });
   }, []);
+
+  const handleChangeTimeWindow = useCallback(
+    (win: TimeRangeMinutes) => {
+      setTimeWindow(win);
+      timeWindowRef.current = win;
+      refreshRangeForScope(win, nodeFilterRef.current);
+    },
+    [refreshRangeForScope],
+  );
+
+  const handleChangeNodeFilter = useCallback(
+    (nextNode: string) => {
+      const normalized = nextNode || 'ALL';
+      setNodeFilter(normalized);
+      nodeFilterRef.current = normalized;
+      refreshRangeForScope(timeWindowRef.current, normalized);
+    },
+    [refreshRangeForScope],
+  );
 
   const indexTasksForSession = useCallback(
     (sessionId: string, updatedAt: string, taskList: A2ATask[]) => {
@@ -341,11 +388,21 @@ export function App() {
       if (fetchInFlightRef.current && !forceScan) return;
       fetchInFlightRef.current = true;
       try {
+        const curNodeName = nodeFilterRef.current;
+        const curNodes = telemetryNodesRef.current;
+        const matchedCurNode =
+          curNodeName !== 'ALL'
+            ? curNodes.find((n) => n.nodeName === curNodeName) ?? null
+            : null;
         const [agList, sessList, tel, range] = await Promise.all([
           listAgents(),
           listSessions(),
           fetchClusterTelemetry(),
-          fetchTelemetryRange(timeWindowRef.current),
+          fetchTelemetryRange(
+            timeWindowRef.current,
+            matchedCurNode,
+            !matchedCurNode && curNodes.length >= 2,
+          ),
         ]);
         const agentOrder: Record<string, number> = {
           'sre-orchestrator': 0,
@@ -364,11 +421,21 @@ export function App() {
         );
         agentsRef.current = sortedAgents;
         sessionsRef.current = sortedSessions;
+        telemetryNodesRef.current = tel.nodes;
         lastFetchedAtRef.current = Date.now();
         setAgents(sortedAgents);
         setSessions(sortedSessions);
         setTelemetry(tel);
         setRangeSeries(range);
+        // If multi-node cluster detected on first load and range didn't fetch peak yet, refresh once
+        if (
+          curNodeName === 'ALL' &&
+          tel.nodes.length >= 2 &&
+          !range.cpuPeakSeries &&
+          curNodes.length < 2
+        ) {
+          refreshRangeForScope(timeWindowRef.current, 'ALL');
+        }
 
         setSelectedAgent((cur) => {
           if (cur && sortedAgents.some((a) => a.id === cur.id)) return cur;
@@ -399,7 +466,7 @@ export function App() {
         fetchInFlightRef.current = false;
       }
     },
-    [loadSessionDetail, scanSessionsIndex],
+    [loadSessionDetail, refreshRangeForScope, scanSessionsIndex],
   );
 
   const fetchAllDataRef = useRef(fetchAllData);
@@ -976,6 +1043,21 @@ export function App() {
     setActiveTab('cluster');
   }, []);
 
+  const handleAskAiPrefill = useCallback((prompt: string, agentName?: string) => {
+    const preferredName = agentName || BRAND.defaultAgentName;
+    const matched =
+      agentsRef.current.find((a) => extractAgentRef(a).name === preferredName) ||
+      agentsRef.current[0];
+    abortRef.current?.abort();
+    setIsStreaming(false);
+    activeSessionIdRef.current = null;
+    if (matched) setSelectedAgent(matched);
+    setActiveSession(null);
+    setTasks([]);
+    setChatPrefill((cur) => ({ text: prompt, nonce: cur.nonce + 1 }));
+    setActiveTab('chat');
+  }, []);
+
   const activeModelLabel = useMemo(() => {
     const primary = selectedAgent || agents[0];
     if (!primary?.model) return undefined;
@@ -1027,15 +1109,18 @@ export function App() {
               telemetry={telemetry}
               rangeSeries={rangeSeries}
               timeWindow={timeWindow}
+              nodeFilter={nodeFilter}
               refreshing={refreshing}
               onRefresh={() => void handleManualRefresh()}
               onChangeTimeWindow={handleChangeTimeWindow}
+              onChangeNodeFilter={handleChangeNodeFilter}
               pendingSessionIds={pendingSessionIds}
               getSessionTitle={getSessionTitle}
               onOpenAgentChat={handleOpenAgentChat}
               onQuickDiagnose={(agName, prompt, title) =>
                 void handleQuickDiagnose(agName, prompt, title)
               }
+              onAskAiPrefill={handleAskAiPrefill}
               onOpenSession={handleOpenSession}
               onGoToApprovals={() => setActiveTab('approvals')}
               onOpenHeadlamp={handleOpenHeadlamp}
@@ -1087,6 +1172,8 @@ export function App() {
             onOpenModelConfig={() => setModelModalOpen(true)}
             onOpenFaultDrill={() => setDrillModalOpen(true)}
             onOpenHeadlamp={handleOpenHeadlamp}
+            prefillPrompt={chatPrefill.text}
+            prefillNonce={chatPrefill.nonce}
             onSubmitApproval={(approval, payload, label) =>
               handleSubmitApproval(approval, payload, label)
             }

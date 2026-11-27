@@ -77,3 +77,70 @@ export function buildMonotoneSmoothPath(
 
   return parts.join(' ');
 }
+
+/**
+ * Maps a pointer's viewport clientX onto the nearest data point index in an SVG
+ * chart, accurately accounting for default `preserveAspectRatio="xMidYMid meet"`
+ * scaling and horizontal centering when the DOM box differs from the viewBox.
+ */
+export function resolveHoverPointIndex(params: {
+  clientX: number;
+  rectLeft: number;
+  rectWidth: number;
+  rectHeight: number;
+  viewBoxW: number;
+  viewBoxH: number;
+  padL: number;
+  plotW: number;
+  count: number;
+}): number {
+  const {
+    clientX,
+    rectLeft,
+    rectWidth,
+    rectHeight,
+    viewBoxW,
+    viewBoxH,
+    padL,
+    plotW,
+    count,
+  } = params;
+  if (count <= 1 || rectWidth <= 0 || rectHeight <= 0 || viewBoxW <= 0 || viewBoxH <= 0 || plotW <= 0) {
+    return 0;
+  }
+  const scale = Math.min(rectWidth / viewBoxW, rectHeight / viewBoxH);
+  const renderedW = viewBoxW * scale;
+  const offsetX = (rectWidth - renderedW) / 2;
+  const svgX = (clientX - rectLeft - offsetX) / scale;
+  const clampedX = Math.min(padL + plotW, Math.max(padL, svgX));
+  return Math.round(((clampedX - padL) / plotW) * (count - 1));
+}
+
+/**
+ * Computes a pixel `left` offset for a floating chart tooltip so it follows
+ * right beside the active crosshair and flips to the left side near the right edge.
+ */
+export function computeTooltipLeftPx(params: {
+  anchorX: number;
+  containerWidth: number;
+  tooltipWidth?: number;
+  gap?: number;
+  minLeft?: number;
+  rightMargin?: number;
+}): number {
+  const {
+    anchorX,
+    containerWidth,
+    tooltipWidth = 162,
+    gap = 12,
+    minLeft = 8,
+    rightMargin = 8,
+  } = params;
+  const maxLeft = Math.max(minLeft, containerWidth - tooltipWidth - rightMargin);
+  const preferredRight = anchorX + gap;
+  if (preferredRight <= maxLeft) {
+    return Math.max(minLeft, preferredRight);
+  }
+  const flippedLeft = anchorX - gap - tooltipWidth;
+  return Math.max(minLeft, Math.min(maxLeft, flippedLeft));
+}

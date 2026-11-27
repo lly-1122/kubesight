@@ -191,13 +191,48 @@ export type InspectedResourceKind =
   | 'Service'
   | 'Ingress';
 
+export type PodStatusFilter = 'all' | 'running' | 'succeeded';
+
 export interface ClusterDeepLinkTarget {
   tab: ClusterResourceTab;
   namespace?: string;
+  search?: string;
+  onlyAbnormal?: boolean;
+  podStatus?: PodStatusFilter;
   inspect?: {
     kind: InspectedResourceKind;
     namespace?: string;
     name: string;
+  };
+}
+
+export interface ResolvedClusterFilters {
+  tab: ClusterResourceTab;
+  namespaceFilter: string;
+  search: string;
+  onlyAbnormal: boolean;
+  podStatusFilter: PodStatusFilter;
+  shouldCloseInspector: boolean;
+}
+
+/**
+ * Resolves a parsed deep-link target into a complete, deterministic filter state
+ * so drilling down from Dashboard / Chat always resets stale search, namespace,
+ * abnormal-only, and pod-status filters from previous interactions.
+ */
+export function resolveDeepLinkFilters(target: ClusterDeepLinkTarget): ResolvedClusterFilters {
+  const onlyAbnormal = Boolean(target.onlyAbnormal);
+  return {
+    tab: target.tab,
+    namespaceFilter:
+      target.tab === 'nodes' || target.tab === 'namespaces'
+        ? 'ALL'
+        : target.namespace || 'ALL',
+    search: target.search ?? '',
+    onlyAbnormal,
+    podStatusFilter:
+      target.tab === 'pods' && !onlyAbnormal ? (target.podStatus ?? 'all') : 'all',
+    shouldCloseInspector: !target.inspect,
   };
 }
 
@@ -584,85 +619,108 @@ export function parseClusterDeepLink(path?: string): ClusterDeepLinkTarget {
     });
 
   let nsQuery: string | undefined;
+  let searchQuery: string | undefined;
+  let onlyAbnormal: boolean | undefined;
+  let podStatus: PodStatusFilter | undefined;
   if (rawSearch) {
     try {
       const p = new URLSearchParams(rawSearch);
       nsQuery = p.get('namespaces') || undefined;
+      const qVal = p.get('q');
+      if (qVal) searchQuery = qVal;
+      const abnormalVal = p.get('abnormal');
+      if (abnormalVal === '1' || abnormalVal === 'true') {
+        onlyAbnormal = true;
+      }
+      const statusVal = (p.get('status') || '').toLowerCase();
+      if (statusVal === 'running' || statusVal === 'succeeded') {
+        podStatus = statusVal;
+      } else if (statusVal === 'abnormal') {
+        onlyAbnormal = true;
+      }
     } catch {
       // ignore invalid query
     }
   }
 
+  const withQueryFilters = (base: ClusterDeepLinkTarget): ClusterDeepLinkTarget => {
+    const out: ClusterDeepLinkTarget = { ...base };
+    if (searchQuery !== undefined) out.search = searchQuery;
+    if (onlyAbnormal) out.onlyAbnormal = true;
+    if (podStatus && out.tab === 'pods' && !onlyAbnormal) out.podStatus = podStatus;
+    return out;
+  };
+
   const head = (segs[0] || '').toLowerCase();
   if (head === 'deployments' || head === 'workloads') {
     if (segs.length >= 3) {
-      return {
+      return withQueryFilters({
         tab: 'deployments',
         namespace: segs[1],
         inspect: { kind: 'Deployment', namespace: segs[1], name: segs[2] },
-      };
+      });
     }
-    return { tab: 'deployments', namespace: nsQuery };
+    return withQueryFilters({ tab: 'deployments', namespace: nsQuery });
   }
   if (head === 'statefulsets') {
     if (segs.length >= 3) {
-      return {
+      return withQueryFilters({
         tab: 'statefulsets',
         namespace: segs[1],
         inspect: { kind: 'StatefulSet', namespace: segs[1], name: segs[2] },
-      };
+      });
     }
-    return { tab: 'statefulsets', namespace: nsQuery };
+    return withQueryFilters({ tab: 'statefulsets', namespace: nsQuery });
   }
   if (head === 'cronjobs') {
     if (segs.length >= 3) {
-      return {
+      return withQueryFilters({
         tab: 'cronjobs',
         namespace: segs[1],
         inspect: { kind: 'CronJob', namespace: segs[1], name: segs[2] },
-      };
+      });
     }
-    return { tab: 'cronjobs', namespace: nsQuery };
+    return withQueryFilters({ tab: 'cronjobs', namespace: nsQuery });
   }
   if (head === 'persistentvolumeclaims' || head === 'pvcs') {
     if (segs.length >= 3) {
-      return {
+      return withQueryFilters({
         tab: 'pvcs',
         namespace: segs[1],
         inspect: { kind: 'PersistentVolumeClaim', namespace: segs[1], name: segs[2] },
-      };
+      });
     }
-    return { tab: 'pvcs', namespace: nsQuery };
+    return withQueryFilters({ tab: 'pvcs', namespace: nsQuery });
   }
   if (head === 'configmaps') {
     if (segs.length >= 3) {
-      return {
+      return withQueryFilters({
         tab: 'configmaps',
         namespace: segs[1],
         inspect: { kind: 'ConfigMap', namespace: segs[1], name: segs[2] },
-      };
+      });
     }
-    return { tab: 'configmaps', namespace: nsQuery };
+    return withQueryFilters({ tab: 'configmaps', namespace: nsQuery });
   }
   if (head === 'pods') {
     if (segs.length >= 3) {
-      return {
+      return withQueryFilters({
         tab: 'pods',
         namespace: segs[1],
         inspect: { kind: 'Pod', namespace: segs[1], name: segs[2] },
-      };
+      });
     }
-    return { tab: 'pods', namespace: nsQuery };
+    return withQueryFilters({ tab: 'pods', namespace: nsQuery });
   }
   if (head === 'nodes') {
     if (segs.length >= 2) {
-      return { tab: 'nodes', inspect: { kind: 'Node', name: segs[1] } };
+      return withQueryFilters({ tab: 'nodes', inspect: { kind: 'Node', name: segs[1] } });
     }
-    return { tab: 'nodes' };
+    return withQueryFilters({ tab: 'nodes' });
   }
   if (head === 'services' || head === 'ingresses') {
     if (segs.length >= 3) {
-      return {
+      return withQueryFilters({
         tab: 'network',
         namespace: segs[1],
         inspect: {
@@ -670,20 +728,20 @@ export function parseClusterDeepLink(path?: string): ClusterDeepLinkTarget {
           namespace: segs[1],
           name: segs[2],
         },
-      };
+      });
     }
-    return { tab: 'network', namespace: nsQuery };
+    return withQueryFilters({ tab: 'network', namespace: nsQuery });
   }
   if (head === 'events') {
-    return { tab: 'events', namespace: nsQuery };
+    return withQueryFilters({ tab: 'events', namespace: nsQuery });
   }
   if (head === 'namespaces') {
     if (segs.length >= 2) {
-      return { tab: 'pods', namespace: segs[1] };
+      return withQueryFilters({ tab: 'pods', namespace: segs[1] });
     }
-    return { tab: 'namespaces' };
+    return withQueryFilters({ tab: 'namespaces' });
   }
-  return { tab: 'pods', namespace: nsQuery };
+  return withQueryFilters({ tab: 'pods', namespace: nsQuery });
 }
 
 async function fetchK8sList(apiPath: string): Promise<K8sRawResource[]> {

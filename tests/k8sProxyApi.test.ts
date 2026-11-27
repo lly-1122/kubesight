@@ -9,6 +9,7 @@ import {
   parsePodRow,
   parsePvcRow,
   parseStatefulSetRow,
+  resolveDeepLinkFilters,
   stripManagedFields,
 } from '../src/lib/k8sProxyApi.ts';
 
@@ -134,6 +135,94 @@ describe('k8sProxyApi native cluster parsers', () => {
     assert.deepEqual(parseClusterDeepLink('/c/main/configmaps?namespaces=kagent'), {
       tab: 'configmaps',
       namespace: 'kagent',
+    });
+  });
+
+  it('parses pod status / abnormal / search query params and resets stale filters cleanly', () => {
+    const runningTarget = parseClusterDeepLink('/c/main/pods?status=running');
+    assert.deepEqual(runningTarget, {
+      tab: 'pods',
+      namespace: undefined,
+      podStatus: 'running',
+    });
+    assert.deepEqual(resolveDeepLinkFilters(runningTarget), {
+      tab: 'pods',
+      namespaceFilter: 'ALL',
+      search: '',
+      onlyAbnormal: false,
+      podStatusFilter: 'running',
+      shouldCloseInspector: true,
+    });
+
+    const succeededTarget = parseClusterDeepLink('/c/main/pods?status=succeeded');
+    assert.deepEqual(resolveDeepLinkFilters(succeededTarget), {
+      tab: 'pods',
+      namespaceFilter: 'ALL',
+      search: '',
+      onlyAbnormal: false,
+      podStatusFilter: 'succeeded',
+      shouldCloseInspector: true,
+    });
+
+    const abnormalTarget = parseClusterDeepLink('/c/main/pods?status=abnormal');
+    assert.deepEqual(resolveDeepLinkFilters(abnormalTarget), {
+      tab: 'pods',
+      namespaceFilter: 'ALL',
+      search: '',
+      onlyAbnormal: true,
+      podStatusFilter: 'all',
+      shouldCloseInspector: true,
+    });
+
+    // Drilling down to a specific namespace clears stale search & abnormal/status filters
+    const nsTarget = parseClusterDeepLink('/c/main/pods?namespaces=kagent');
+    assert.deepEqual(resolveDeepLinkFilters(nsTarget), {
+      tab: 'pods',
+      namespaceFilter: 'kagent',
+      search: '',
+      onlyAbnormal: false,
+      podStatusFilter: 'all',
+      shouldCloseInspector: true,
+    });
+
+    // Drilling down to a plain pods/deployments list resets namespace to ALL and search to ''
+    assert.deepEqual(resolveDeepLinkFilters(parseClusterDeepLink('/c/main/pods')), {
+      tab: 'pods',
+      namespaceFilter: 'ALL',
+      search: '',
+      onlyAbnormal: false,
+      podStatusFilter: 'all',
+      shouldCloseInspector: true,
+    });
+    assert.deepEqual(resolveDeepLinkFilters(parseClusterDeepLink('/c/main/deployments')), {
+      tab: 'deployments',
+      namespaceFilter: 'ALL',
+      search: '',
+      onlyAbnormal: false,
+      podStatusFilter: 'all',
+      shouldCloseInspector: true,
+    });
+
+    // Inspecting a specific Pod keeps inspector open while clearing stale search & status filters
+    const inspectTarget = parseClusterDeepLink('/c/main/pods/biz-test/demo-biz-5f5ff6d6cf-xshm5');
+    assert.deepEqual(resolveDeepLinkFilters(inspectTarget), {
+      tab: 'pods',
+      namespaceFilter: 'biz-test',
+      search: '',
+      onlyAbnormal: false,
+      podStatusFilter: 'all',
+      shouldCloseInspector: false,
+    });
+
+    // Explicit search query ?q= is respected when supplied
+    const qTarget = parseClusterDeepLink('/c/main/pods?namespaces=monitoring&q=prometheus');
+    assert.deepEqual(resolveDeepLinkFilters(qTarget), {
+      tab: 'pods',
+      namespaceFilter: 'monitoring',
+      search: 'prometheus',
+      onlyAbnormal: false,
+      podStatusFilter: 'all',
+      shouldCloseInspector: true,
     });
   });
 });

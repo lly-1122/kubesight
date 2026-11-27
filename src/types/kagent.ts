@@ -231,7 +231,35 @@ export interface NamespacePodStat {
 export interface PodResourceHotspot {
   namespace: string;
   pod: string;
+  node?: string;
   value: number; // cores for CPU, bytes for Memory
+}
+
+export interface NodeTelemetryItem {
+  nodeName: string;
+  internalIP: string;
+  instance: string; // e.g. "10.0.0.10:9100" matched from node_exporter
+  roles: string[];
+  kubeletVersion: string;
+  ready: boolean;
+  pressures: string[]; // DiskPressure / MemoryPressure / PIDPressure
+  cpuPercent: number | null;
+  cpuCoresUsed: number | null;
+  cpuCoresTotal: number | null;
+  memoryPercent: number | null;
+  memoryUsedBytes: number | null;
+  memoryTotalBytes: number | null;
+  memRequestPercent: number | null;
+  memRequestBytes: number | null;
+  memAllocatableBytes: number | null;
+  diskPercent: number | null;
+  diskUsedBytes: number | null;
+  diskTotalBytes: number | null;
+  load1: number | null;
+  podsCount: number;
+  podsAllocatable: number | null;
+  netRxBytesPerSec: number | null;
+  netTxBytesPerSec: number | null;
 }
 
 export interface PodPhaseCounts {
@@ -251,8 +279,11 @@ export interface TimeSeriesPoint {
 
 export interface TelemetryRangeSeries {
   windowMinutes: TimeRangeMinutes;
+  nodeFilter?: string; // 'ALL' or specific nodeName
   cpuSeries: TimeSeriesPoint[];
+  cpuPeakSeries?: TimeSeriesPoint[];
   memSeries: TimeSeriesPoint[];
+  memPeakSeries?: TimeSeriesPoint[];
   netRxSeries: TimeSeriesPoint[]; // KB/s
   netTxSeries: TimeSeriesPoint[]; // KB/s
 }
@@ -261,6 +292,7 @@ export interface ClusterTelemetry {
   nodesReady: number | null;
   nodesTotal: number | null;
   nodeLoad1: number | null;
+  nodes: NodeTelemetryItem[];
   podsRunning: number | null;
   podsAbnormal: number | null;
   restarts1h: number | null;
@@ -268,8 +300,14 @@ export interface ClusterTelemetry {
   deploymentsTotal: number | null;
   deploymentsUnavailable: number | null;
   cpuPercent: number | null;
+  cpuCoresUsed: number | null;
+  cpuCoresTotal: number | null;
   memoryPercent: number | null;
+  memoryUsedBytes: number | null;
+  memoryTotalBytes: number | null;
   diskPercent: number | null;
+  diskUsedBytes: number | null;
+  diskTotalBytes: number | null;
   netRxBytesPerSec: number | null;
   netTxBytesPerSec: number | null;
   podPhases: PodPhaseCounts;

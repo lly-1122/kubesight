@@ -102,7 +102,8 @@ describe('workload PromQL & safe HITL quick action prompts', () => {
     assert.ok(podQ.cpuQuery.includes('pod="web-abc-123"'));
 
     const depQ = buildWorkloadPromQueries('Deployment', 'demo-business', 'web.v1');
-    assert.ok(depQ.cpuQuery.includes('pod=~"^web\\.v1-[a-z0-9]{6,10}-[a-z0-9]{5}$"'));
+    // PromQL double-quoted regex requires \\. so Prometheus unescapes to \. for RE2
+    assert.ok(depQ.cpuQuery.includes('pod=~"^web\\\\.v1-[a-z0-9]{6,10}-[a-z0-9]{5}$"'));
     // Verify tightened Deployment regex matches real RS pods and excludes sibling deployments
     const rx = /^kagent-ui-[a-z0-9]{6,10}-[a-z0-9]{5}$/;
     assert.ok(rx.test('kagent-ui-77565748d7-d9ttl'));

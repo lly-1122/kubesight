@@ -110,8 +110,14 @@ if [[ "${INSTALL_DRILL_SANDBOX}" == "true" ]]; then
 fi
 kubectl apply -f "${SCRIPT_DIR}/prometheus-rules.yaml"
 
-echo "==> [5/7] 部署 Nginx 网关、告警派发器、SRE 多智能体与 RBAC..."
+echo "==> [5/7] 部署 Nginx 网关、MCP 防爆护栏、告警派发器、SRE 多智能体与 RBAC..."
 kubectl apply -f "${SCRIPT_DIR}/nginx-configmap.yaml"
+kubectl apply -f "${SCRIPT_DIR}/mcp-guard.yaml"
+kubectl rollout status deploy/kagent-mcp-guard -n kagent --timeout=90s
+if kubectl get remotemcpserver kagent-tool-server -n kagent >/dev/null 2>&1; then
+  kubectl patch remotemcpserver kagent-tool-server -n kagent --type=merge \
+    -p '{"spec":{"url":"http://kagent-mcp-guard.kagent:8084/mcp"}}'
+fi
 kubectl apply -f "${SCRIPT_DIR}/alert-dispatcher.yaml"
 kubectl apply -f "${SCRIPT_DIR}/kubesight-stack.yaml"
 

@@ -25,6 +25,11 @@ data:
         keepalive 16;
     }
 
+    upstream mcp_guard_backend {
+        server kagent-mcp-guard.kagent.svc.cluster.local:8084;
+        keepalive 16;
+    }
+
     upstream headlamp_backend {
         server headlamp.headlamp.svc.cluster.local:80;
         keepalive 16;
@@ -68,12 +73,21 @@ data:
             proxy_send_timeout 1800s;
         }
 
-        location /prom/ {
-            proxy_pass http://prom_backend/;
+        # Read-only Prometheus query whitelist (GET/HEAD only, fixed internal upstream)
+        location ~ ^/prom/api/v1/(query|query_range|alerts|rules|targets|labels|label/[^/]+/values)$ {
+            limit_except GET HEAD {
+                deny all;
+            }
+            rewrite ^/prom/(.*)$ /$1 break;
+            proxy_pass http://prom_backend;
             proxy_http_version 1.1;
             proxy_set_header Connection "";
             proxy_set_header Host $host;
             proxy_read_timeout 30s;
+        }
+
+        location /prom/ {
+            return 403;
         }
 
         location /dispatcher/ {
@@ -82,6 +96,14 @@ data:
             proxy_set_header Connection "";
             proxy_set_header Host $host;
             proxy_read_timeout 30s;
+        }
+
+        location /guard/ {
+            proxy_pass http://mcp_guard_backend/guard/;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_read_timeout 15s;
         }
 
         location /headlamp/ {

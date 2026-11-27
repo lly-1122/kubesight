@@ -8,11 +8,15 @@ export function CopyTextButton({
   text,
   label = '复制',
   copiedLabel = '已复制',
+  iconOnly = false,
+  title,
   className = '',
 }: {
   text: string;
   label?: string;
   copiedLabel?: string;
+  iconOnly?: boolean;
+  title?: string;
   className?: string;
 }) {
   const [copied, setCopied] = useState(false);
@@ -29,10 +33,18 @@ export function CopyTextButton({
     <button
       type="button"
       onClick={() => void handleCopy()}
-      className={`ks-tap inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-chip-hover hover:text-ink ${className}`}
+      title={copied ? copiedLabel : (title ?? label)}
+      aria-label={copied ? copiedLabel : (title ?? label)}
+      className={`ks-tap inline-flex items-center gap-1 rounded-md text-muted transition-colors hover:bg-chip-hover hover:text-ink ${
+        iconOnly ? 'p-1.5 text-[11px]' : 'px-1.5 py-0.5 text-[11px]'
+      } ${copied ? 'text-ok-ink' : ''} ${className}`}
     >
-      {copied ? <Check className="h-3 w-3 text-ok" /> : <Copy className="h-3 w-3" />}
-      <span>{copied ? copiedLabel : label}</span>
+      {copied ? (
+        <Check className={iconOnly ? 'h-3.5 w-3.5 text-ok' : 'h-3 w-3 text-ok'} />
+      ) : (
+        <Copy className={iconOnly ? 'h-3.5 w-3.5' : 'h-3 w-3'} />
+      )}
+      {!iconOnly && <span>{copied ? copiedLabel : label}</span>}
     </button>
   );
 }

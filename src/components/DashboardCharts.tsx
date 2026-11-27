@@ -1,24 +1,43 @@
 import { Boxes, SearchCode } from 'lucide-react';
-import { useId, useMemo, useRef, useState } from 'react';
-import { buildMonotoneSmoothPath } from '@/lib/chartCurve';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  buildMonotoneSmoothPath,
+  computeTooltipLeftPx,
+  resolveHoverPointIndex,
+} from '@/lib/chartCurve';
 import { useAnimatedNumber } from '@/lib/useAnimatedNumber';
 import type { PodPhaseCounts, PodResourceHotspot, TimeSeriesPoint } from '@/types/kagent';
 
 /* ============================================================================
- * 1. Radial Arc Gauge (Interactive Hover + Smooth Animated Sweep)
+ * 1. Radial Arc Gauge (Precision Calibrated Scale + Capacity Readout)
  * ========================================================================== */
 interface RadialGaugeProps {
   label: string;
   percent: number | null;
+  usageText?: string;
   sublabel?: string;
   accentVar?: string;
   onAction?: () => void;
   actionHint?: string;
 }
 
+const GAUGE_TICKS = Array.from({ length: 21 }, (_, idx) => {
+  const pct = idx * 5;
+  const deg = 150 + (pct / 100) * 240;
+  const rad = (deg * Math.PI) / 180;
+  const isMajor = idx % 5 === 0;
+  return {
+    pct,
+    isMajor,
+    cos: Math.cos(rad),
+    sin: Math.sin(rad),
+  };
+});
+
 export function RadialGauge({
   label,
   percent,
+  usageText,
   sublabel,
   accentVar = 'var(--ks-chart-1)',
   onAction,
@@ -27,11 +46,12 @@ export function RadialGauge({
   const [hovered, setHovered] = useState(false);
   const animatedPercent = useAnimatedNumber(percent, 560);
 
-  const size = 90;
-  const stroke = hovered ? 8.4 : 7;
-  const r = (size - 9) / 2;
-  const cx = size / 2;
-  const cy = size / 2;
+  const vw = 136;
+  const vh = 114;
+  const cx = 68;
+  const cy = 64;
+  const r = 40;
+  const stroke = hovered ? 7.2 : 6.2;
   const circumference = 2 * Math.PI * r;
   const arcFraction = 240 / 360;
   const arcLength = circumference * arcFraction;
@@ -48,6 +68,15 @@ export function RadialGauge({
           ? 'var(--ks-warn)'
           : accentVar;
 
+  const tooltipText = [
+    label,
+    animatedPercent !== null ? `${clamped.toFixed(1)}%` : null,
+    usageText ? `已用/总量: ${usageText}` : null,
+    sublabel || null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   return (
     <button
       type="button"
@@ -55,16 +84,65 @@ export function RadialGauge({
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       disabled={!onAction}
-      className="ks-tap group flex flex-col items-center rounded-xl px-1.5 py-1.5 text-center transition-colors hover:bg-chip/75 disabled:cursor-default"
+      title={tooltipText}
+      className="ks-tap group flex flex-col items-center rounded-xl px-1.5 py-2 text-center transition-colors hover:bg-chip/75 disabled:cursor-default"
     >
-      <div className="relative" style={{ width: size, height: size - 8 }}>
+      <div className="relative aspect-[136/114] w-full max-w-[132px]">
         <svg
-          width={size}
-          height={size}
-          viewBox={`0 0 ${size} ${size}`}
-          className="overflow-visible"
+          viewBox={`0 0 ${vw} ${vh}`}
+          className="h-full w-full overflow-visible"
         >
-          {/* Background Track */}
+          {/* Outer Precision Scale Ticks (0%..100%, major ticks at 0/25/50/75/100) */}
+          {GAUGE_TICKS.map((tk) => {
+            const innerR = tk.isMajor ? r + 6.2 : r + 6.8;
+            const outerR = tk.isMajor ? r + 10.8 : r + 9;
+            const active = animatedPercent !== null && tk.pct <= clamped + 0.5;
+            return (
+              <line
+                key={tk.pct}
+                x1={cx + innerR * tk.cos}
+                y1={cy + innerR * tk.sin}
+                x2={cx + outerR * tk.cos}
+                y2={cy + outerR * tk.sin}
+                stroke={active ? strokeColor : 'var(--ks-border-strong)'}
+                strokeWidth={tk.isMajor ? 1.5 : 1}
+                strokeLinecap="round"
+                opacity={active ? (tk.isMajor ? 0.92 : 0.65) : tk.isMajor ? 0.62 : 0.35}
+                style={{ transition: 'stroke 220ms ease, opacity 220ms ease' }}
+              />
+            );
+          })}
+
+          {/* Calibrated Scale Numerals (0 / 50 / 100) */}
+          <text
+            x={cx - 51}
+            y={cy + 34}
+            textAnchor="middle"
+            className="fill-muted font-mono text-[9.5px]"
+            opacity="0.85"
+          >
+            0
+          </text>
+          <text
+            x={cx}
+            y={cy - 54}
+            textAnchor="middle"
+            className="fill-muted font-mono text-[9.5px]"
+            opacity="0.85"
+          >
+            50
+          </text>
+          <text
+            x={cx + 51}
+            y={cy + 34}
+            textAnchor="middle"
+            className="fill-muted font-mono text-[9.5px]"
+            opacity="0.85"
+          >
+            100
+          </text>
+
+          {/* Background Arc Track */}
           <circle
             cx={cx}
             cy={cy}
@@ -95,24 +173,34 @@ export function RadialGauge({
               }}
             />
           )}
+          {/* Center Percentage Readout — SVG text scales 1:1 with ring at every viewport */}
+          <text
+            x={cx}
+            y={cy + 6}
+            textAnchor="middle"
+            className="fill-ink font-semibold tabular-nums"
+          >
+            <tspan fontSize="16" letterSpacing="-0.02em">
+              {animatedPercent !== null ? clamped.toFixed(1) : '--'}
+            </tspan>
+            {animatedPercent !== null && (
+              <tspan dx="1.5" fontSize="10" className="fill-muted font-medium">
+                %
+              </tspan>
+            )}
+          </text>
         </svg>
-
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center pt-1">
-          <span className="text-[16px] font-semibold tracking-tight tabular-nums text-ink transition-transform duration-150 group-hover:scale-105">
-            {animatedPercent !== null ? `${clamped.toFixed(1)}%` : '--'}
-          </span>
-        </div>
       </div>
 
-      <span className="mt-0.5 text-[11.5px] font-medium text-ink-2 transition-colors group-hover:text-ink">
+      <span className="mt-1 text-[12px] font-medium text-ink transition-colors group-hover:text-ink">
         {label}
       </span>
 
-      <span className="h-[15px] text-[10.5px] tabular-nums text-muted">
+      <span className="mt-0.5 h-[17px] max-w-full truncate font-mono text-[11px] font-medium tabular-nums text-muted">
         {hovered && onAction ? (
-          <span className="font-medium text-chart-1">{actionHint} →</span>
+          <span className="font-sans font-medium text-chart-1">{actionHint} →</span>
         ) : (
-          sublabel || ''
+          usageText || '--'
         )}
       </span>
     </button>
@@ -122,11 +210,13 @@ export function RadialGauge({
 /* ============================================================================
  * 2. Pod Phase Donut Ring Chart (Interactive Segment & Legend Hover)
  * ========================================================================== */
+export type PodDonutFilter = 'running' | 'succeeded' | 'abnormal';
+
 interface PodDonutChartProps {
   phases: PodPhaseCounts;
   abnormalCount: number | null;
   available: boolean;
-  onOpenPodsView?: () => void;
+  onOpenPodsView?: (filter?: PodDonutFilter) => void;
 }
 
 export function PodDonutChart({
@@ -182,7 +272,13 @@ export function PodDonutChart({
 
   const hoveredSeg = segments.find((s) => s.key === hoveredKey);
 
-  const legendRows = [
+  const legendRows: Array<{
+    key: PodDonutFilter;
+    label: string;
+    dotClass: string;
+    value: number;
+    valClass: string;
+  }> = [
     {
       key: 'running',
       label: '运行中',
@@ -210,9 +306,9 @@ export function PodDonutChart({
     <div className="flex items-center gap-4">
       <button
         type="button"
-        onClick={onOpenPodsView}
+        onClick={() => onOpenPodsView?.()}
         disabled={!onOpenPodsView}
-        title={onOpenPodsView ? '点击在 Headlamp 中查看全部 Pod' : undefined}
+        title={onOpenPodsView ? '点击查看全部 Pod' : undefined}
         className="ks-tap group relative shrink-0 rounded-full focus:outline-none disabled:cursor-default"
         style={{ width: size, height: size }}
       >
@@ -275,12 +371,15 @@ export function PodDonutChart({
 
       <div className="min-w-0 flex-1 space-y-1 text-[12px]">
         {legendRows.map((row) => (
-          <div
+          <button
             key={row.key}
+            type="button"
+            disabled={!onOpenPodsView}
+            title={onOpenPodsView ? `点击查看「${row.label}」Pod` : undefined}
             onMouseEnter={() => setHoveredKey(row.key)}
             onMouseLeave={() => setHoveredKey(null)}
-            onClick={onOpenPodsView}
-            className={`flex items-center justify-between gap-2 rounded-md px-2 py-1 transition-colors ${
+            onClick={() => onOpenPodsView?.(row.key)}
+            className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left transition-colors disabled:cursor-default ${
               onOpenPodsView ? 'cursor-pointer' : ''
             } ${hoveredKey === row.key ? 'bg-chip' : 'hover:bg-chip/60'}`}
           >
@@ -291,7 +390,7 @@ export function PodDonutChart({
             <span className={`tabular-nums ${row.valClass}`}>
               {available ? row.value : '--'}
             </span>
-          </div>
+          </button>
         ))}
       </div>
     </div>
@@ -313,8 +412,11 @@ interface InteractiveTrendChartProps {
   subtitle?: string;
   seriesA: SeriesSpec;
   seriesB: SeriesSpec;
+  peakOverlayA?: TimeSeriesPoint[];
+  peakOverlayB?: TimeSeriesPoint[];
   fixedMaxY?: number;
   refreshing?: boolean;
+  embedded?: boolean;
   formatValue?: (v: number) => string;
 }
 
@@ -355,20 +457,56 @@ export function InteractiveTrendChart({
   subtitle,
   seriesA,
   seriesB,
+  peakOverlayA,
+  peakOverlayB,
   fixedMaxY,
   refreshing = false,
+  embedded = false,
   formatValue = (v) => `${v.toFixed(1)}%`,
 }: InteractiveTrendChartProps) {
   const uid = useId().replace(/:/g, '');
+  const containerRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const [chartSize, setChartSize] = useState({ w: 540, h: 148 });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [showA, setShowA] = useState(true);
   const [showB, setShowB] = useState(true);
 
-  const W = 540;
-  const H = 148;
-  const padL = 38;
-  const padR = 10;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      if (w > 0) {
+        setChartSize((prev) => ({
+          w,
+          h: embedded && h >= 100 ? h : prev.h,
+        }));
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const r = entries[0]?.contentRect ?? el.getBoundingClientRect();
+      const nextW = Math.round(r.width);
+      const nextH = Math.round(r.height);
+      if (nextW > 0) {
+        setChartSize((prev) => ({
+          w: nextW,
+          h: embedded && nextH >= 100 ? nextH : prev.h,
+        }));
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [embedded]);
+
+  const W = Math.max(300, chartSize.w);
+  const H = embedded ? Math.max(112, chartSize.h) : 148;
+  const padL = 44;
+  const padR = 12;
   const padT = 10;
   const padB = 22;
   const plotW = W - padL - padR;
@@ -401,6 +539,20 @@ export function InteractiveTrendChart({
     () => buildSeriesGeometry(seriesB.points, maxY, padL, padT, plotW, plotH),
     [seriesB.points, maxY, plotW, plotH],
   );
+  const geoPeakA = useMemo(
+    () =>
+      peakOverlayA && peakOverlayA.length > 1
+        ? buildSeriesGeometry(peakOverlayA, maxY, padL, padT, plotW, plotH)
+        : null,
+    [peakOverlayA, maxY, plotW, plotH],
+  );
+  const geoPeakB = useMemo(
+    () =>
+      peakOverlayB && peakOverlayB.length > 1
+        ? buildSeriesGeometry(peakOverlayB, maxY, padL, padT, plotW, plotH)
+        : null,
+    [peakOverlayB, maxY, plotW, plotH],
+  );
 
   const rawLatestA = seriesA.points[seriesA.points.length - 1]?.value ?? null;
   const rawLatestB = seriesB.points[seriesB.points.length - 1]?.value ?? null;
@@ -410,9 +562,17 @@ export function InteractiveTrendChart({
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (count === 0 || !svgRef.current) return;
     const rect = svgRef.current.getBoundingClientRect();
-    const relX = ((e.clientX - rect.left) / rect.width) * W;
-    const clampedX = Math.min(padL + plotW, Math.max(padL, relX));
-    const idx = Math.round(((clampedX - padL) / plotW) * Math.max(0, count - 1));
+    const idx = resolveHoverPointIndex({
+      clientX: e.clientX,
+      rectLeft: rect.left,
+      rectWidth: rect.width,
+      rectHeight: rect.height,
+      viewBoxW: W,
+      viewBoxH: H,
+      padL,
+      plotW,
+      count,
+    });
     setHoverIdx(idx);
   };
 
@@ -435,7 +595,13 @@ export function InteractiveTrendChart({
         : [];
 
   return (
-    <div className="ks-dash-card relative overflow-hidden rounded-xl p-4">
+    <div
+      className={
+        embedded
+          ? 'relative flex h-full w-full flex-col overflow-hidden p-4'
+          : 'ks-dash-card relative overflow-hidden rounded-xl p-4'
+      }
+    >
       {refreshing && (
         <div className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] overflow-hidden bg-transparent">
           <div className="ks-refresh-bar h-full w-2/5 bg-gradient-to-r from-transparent via-chart-1 to-transparent" />
@@ -515,19 +681,29 @@ export function InteractiveTrendChart({
       </div>
 
       {/* SVG Canvas */}
-      {count === 0 ? (
-        <div className="flex h-[148px] items-center justify-center rounded-lg border border-line-subtle bg-well text-[12px] text-muted">
-          正在拉取时序监控曲线...
-        </div>
-      ) : (
-        <div className="relative select-none">
-          <svg
-            ref={svgRef}
-            viewBox={`0 0 ${W} ${H}`}
-            className="h-[148px] w-full cursor-crosshair overflow-visible"
-            onMouseMove={handleMouseMove}
-            onMouseLeave={() => setHoverIdx(null)}
+      <div
+        ref={containerRef}
+        className={`relative w-full select-none ${embedded ? 'min-h-[112px] flex-1' : ''}`}
+      >
+        {count === 0 ? (
+          <div
+            className={`flex items-center justify-center rounded-lg border border-line-subtle bg-well text-[12px] text-muted ${
+              embedded ? 'h-full min-h-[112px]' : 'h-[148px]'
+            }`}
           >
+            正在拉取时序监控曲线...
+          </div>
+        ) : (
+          <>
+            <svg
+              ref={svgRef}
+              viewBox={`0 0 ${W} ${H}`}
+              className={`block w-full cursor-crosshair overflow-visible ${
+                embedded ? 'h-full' : 'h-[148px]'
+              }`}
+              onMouseMove={handleMouseMove}
+              onMouseLeave={() => setHoverIdx(null)}
+            >
             <defs>
               <linearGradient id={`gradA-${uid}`} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor={seriesA.colorVar} stopOpacity="0.24" />
@@ -563,6 +739,28 @@ export function InteractiveTrendChart({
                 </g>
               );
             })}
+
+            {/* Optional Multi-Node Peak Reference Overlays (dashed subtle lines) */}
+            {showB && geoPeakB?.line && (
+              <path
+                d={geoPeakB.line}
+                fill="none"
+                stroke={seriesB.colorVar}
+                strokeWidth="1.2"
+                strokeDasharray="3 3"
+                opacity="0.45"
+              />
+            )}
+            {showA && geoPeakA?.line && (
+              <path
+                d={geoPeakA.line}
+                fill="none"
+                stroke={seriesA.colorVar}
+                strokeWidth="1.2"
+                strokeDasharray="3 3"
+                opacity="0.45"
+              />
+            )}
 
             {/* Area & Line Series B */}
             {showB && geoB.area && <path d={geoB.area} fill={`url(#gradB-${uid})`} />}
@@ -691,15 +889,19 @@ export function InteractiveTrendChart({
             )}
           </svg>
 
-          {/* Floating Tooltip */}
-          {hoverIdx !== null && hoverTs !== undefined && (
+          {/* Floating Tooltip — follows active crosshair and flips before right edge */}
+          {hoverIdx !== null && hoverTs !== undefined && (hoverCoordA || hoverCoordB) && (
             <div
-              className="animate-fade-in pointer-events-none absolute top-1 z-10 rounded-lg border border-line bg-elevated/95 px-2.5 py-1.5 text-[11px] tabular-nums shadow-md backdrop-blur-sm"
+              className="animate-fade-in pointer-events-none absolute top-1 z-10 min-w-[144px] rounded-lg border border-line bg-elevated/95 px-2.5 py-1.5 text-[11px] tabular-nums shadow-md backdrop-blur-sm transition-[left] duration-75 ease-out"
               style={{
-                left:
-                  ((hoverCoordA ?? hoverCoordB)?.x ?? 0) > W * 0.62 ? '12px' : undefined,
-                right:
-                  ((hoverCoordA ?? hoverCoordB)?.x ?? 0) <= W * 0.62 ? '12px' : undefined,
+                left: `${computeTooltipLeftPx({
+                  anchorX: (hoverCoordA ?? hoverCoordB)!.x,
+                  containerWidth: W,
+                  tooltipWidth: 162,
+                  gap: 12,
+                  minLeft: padL,
+                  rightMargin: 6,
+                })}px`,
               }}
             >
               <div className="mb-0.5 font-mono text-[10px] text-muted">
@@ -735,8 +937,9 @@ export function InteractiveTrendChart({
               )}
             </div>
           )}
-        </div>
-      )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

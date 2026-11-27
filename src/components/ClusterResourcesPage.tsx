@@ -36,6 +36,7 @@ import {
   fetchClusterResources,
   formatK8sAge,
   parseClusterDeepLink,
+  resolveDeepLinkFilters,
   stripManagedFields,
   type ClusterResourceTab,
   type ClusterResourcesSnapshot,
@@ -50,6 +51,7 @@ import {
   type K8sRawResource,
   type K8sServiceRow,
   type K8sStatefulSetRow,
+  type PodStatusFilter,
 } from '@/lib/k8sProxyApi';
 import {
   buildDeletePodPrompt,
@@ -119,6 +121,7 @@ export function ClusterResourcesPage({
   const [namespaceFilter, setNamespaceFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
+  const [podStatusFilter, setPodStatusFilter] = useState<PodStatusFilter>('all');
 
   const [inspected, setInspected] = useState<InspectedResource | null>(null);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'logs' | 'spec'>('overview');
@@ -152,11 +155,15 @@ export function ClusterResourcesPage({
 
       if (appliedTabNonceRef.current !== nonce) {
         appliedTabNonceRef.current = nonce;
-        setSubTab(target.tab);
-        if (target.namespace) {
-          setNamespaceFilter(target.namespace);
-        } else if (target.tab === 'nodes' || target.tab === 'namespaces') {
-          setNamespaceFilter('ALL');
+        const resolved = resolveDeepLinkFilters(target);
+        setSubTab(resolved.tab);
+        setNamespaceFilter(resolved.namespaceFilter);
+        setSearch(resolved.search);
+        setOnlyAbnormal(resolved.onlyAbnormal);
+        setPodStatusFilter(resolved.podStatusFilter);
+        if (resolved.shouldCloseInspector) {
+          setInspected(null);
+          appliedInspectNonceRef.current = nonce;
         }
       }
 
@@ -346,6 +353,12 @@ export function ClusterResourcesPage({
       snapshot.pods.filter((p) => {
         if (namespaceFilter !== 'ALL' && p.namespace !== namespaceFilter) return false;
         if (onlyAbnormal && !p.isAbnormal) return false;
+        if (!onlyAbnormal && podStatusFilter === 'running' && (p.phase !== 'Running' || p.isAbnormal)) {
+          return false;
+        }
+        if (!onlyAbnormal && podStatusFilter === 'succeeded' && p.phase !== 'Succeeded') {
+          return false;
+        }
         if (!q) return true;
         return (
           p.name.toLowerCase().includes(q) ||
@@ -354,7 +367,7 @@ export function ClusterResourcesPage({
           p.images.some((i) => i.toLowerCase().includes(q))
         );
       }),
-    [snapshot.pods, namespaceFilter, onlyAbnormal, q],
+    [snapshot.pods, namespaceFilter, onlyAbnormal, podStatusFilter, q],
   );
 
   const filteredDeployments = useMemo(
@@ -698,6 +711,16 @@ export function ClusterResourcesPage({
     subTab === 'pvcs' ||
     subTab === 'events';
 
+  const hasActivePodFilters =
+    namespaceFilter !== 'ALL' || search.trim() !== '' || onlyAbnormal || podStatusFilter !== 'all';
+
+  const resetAllFilters = () => {
+    setNamespaceFilter('ALL');
+    setSearch('');
+    setOnlyAbnormal(false);
+    setPodStatusFilter('all');
+  };
+
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-canvas">
       {/* Top Native Toolbar */}
@@ -720,7 +743,10 @@ export function ClusterResourcesPage({
                     key={t.id}
                     type="button"
                     title={t.fullTitle}
-                    onClick={() => setSubTab(t.id)}
+                    onClick={() => {
+                      setSubTab(t.id);
+                      if (t.id !== 'pods') setPodStatusFilter('all');
+                    }}
                     className={`ks-tap inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium whitespace-nowrap transition-colors ${
                       active
                         ? 'bg-surface text-ink shadow-2xs'
@@ -765,14 +791,47 @@ export function ClusterResourcesPage({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="筛选名称、镜像、键名或原因…"
-                  className="h-8 w-[180px] rounded-lg border border-line bg-surface pl-8 pr-2.5 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none sm:w-[210px]"
+                  className="h-8 w-[180px] rounded-lg border border-line bg-surface pl-8 pr-7 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none sm:w-[210px]"
                 />
+                {search && (
+                  <button
+                    type="button"
+                    aria-label="清空搜索词"
+                    title="清空搜索词"
+                    onClick={() => setSearch('')}
+                    className="absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-muted transition-colors hover:bg-chip hover:text-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
               </div>
+
+              {subTab === 'pods' && podStatusFilter !== 'all' && !onlyAbnormal && (
+                <button
+                  type="button"
+                  onClick={() => setPodStatusFilter('all')}
+                  title="点击清除状态筛选，查看全部 Pod"
+                  className={`ks-tap inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                    podStatusFilter === 'running'
+                      ? 'border-ok-line bg-ok-soft text-ok-ink'
+                      : 'border-line-strong bg-chip text-ink'
+                  }`}
+                >
+                  <span>{podStatusFilter === 'running' ? '仅运行中' : '仅已完成 Job'}</span>
+                  <X className="h-3 w-3 opacity-80" />
+                </button>
+              )}
 
               {supportsAbnormalFilter && (
                 <button
                   type="button"
-                  onClick={() => setOnlyAbnormal((v) => !v)}
+                  onClick={() =>
+                    setOnlyAbnormal((v) => {
+                      const next = !v;
+                      if (next) setPodStatusFilter('all');
+                      return next;
+                    })
+                  }
                   className={`ks-tap h-8 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
                     onlyAbnormal
                       ? 'border-warn-line bg-warn-soft text-warn-ink'
@@ -833,6 +892,8 @@ export function ClusterResourcesPage({
           ) : subTab === 'pods' ? (
             <PodsTable
               pods={filteredPods}
+              hasActiveFilters={hasActivePodFilters}
+              onResetFilters={resetAllFilters}
               onInspect={(p, tab) =>
                 openInspector(
                   { kind: 'Pod', name: p.name, namespace: p.namespace, raw: p.raw, podRow: p },
@@ -862,6 +923,8 @@ export function ClusterResourcesPage({
               onFilterPods={(d) => {
                 setNamespaceFilter(d.namespace);
                 setSearch(d.name);
+                setOnlyAbnormal(false);
+                setPodStatusFilter('all');
                 setSubTab('pods');
               }}
               onSafeRestart={(d) => triggerSafeRestart('Deployment', d.namespace, d.name)}
@@ -892,6 +955,8 @@ export function ClusterResourcesPage({
               onFilterPods={(s) => {
                 setNamespaceFilter(s.namespace);
                 setSearch(s.name);
+                setOnlyAbnormal(false);
+                setPodStatusFilter('all');
                 setSubTab('pods');
               }}
               onSafeRestart={(s) => triggerSafeRestart('StatefulSet', s.namespace, s.name)}
@@ -1002,6 +1067,9 @@ export function ClusterResourcesPage({
               counts={nsSummaryCounts}
               onSelectNamespace={(ns) => {
                 setNamespaceFilter(ns);
+                setSearch('');
+                setOnlyAbnormal(false);
+                setPodStatusFilter('all');
                 setSubTab('pods');
               }}
             />
@@ -1590,19 +1658,33 @@ export function ClusterResourcesPage({
  * ========================================================================== */
 function PodsTable({
   pods,
+  hasActiveFilters,
+  onResetFilters,
   onInspect,
   onDiagnose,
   onSafeDelete,
 }: {
   pods: K8sPodRow[];
+  hasActiveFilters?: boolean;
+  onResetFilters?: () => void;
   onInspect: (pod: K8sPodRow, tab: 'overview' | 'logs' | 'spec') => void;
   onDiagnose: (pod: K8sPodRow) => void;
   onSafeDelete: (pod: K8sPodRow) => void;
 }) {
   if (pods.length === 0) {
     return (
-      <div className="ks-card rounded-xl py-16 text-center text-[13px] text-muted">
-        当前筛选条件下暂无匹配的 Pod
+      <div className="ks-card flex flex-col items-center justify-center gap-3 rounded-xl py-16 text-center text-[13px] text-muted">
+        <span>当前筛选条件下暂无匹配的 Pod</span>
+        {hasActiveFilters && onResetFilters && (
+          <button
+            type="button"
+            onClick={onResetFilters}
+            className="ks-tap inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-2 transition-colors hover:border-line-strong hover:text-ink"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>重置筛选条件</span>
+          </button>
+        )}
       </div>
     );
   }

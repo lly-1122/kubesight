@@ -1,6 +1,6 @@
 import { Activity, RefreshCw } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { buildMonotoneSmoothPath } from '@/lib/chartCurve';
+import { buildMonotoneSmoothPath, resolveHoverPointIndex } from '@/lib/chartCurve';
 import {
   fetchWorkloadHistory,
   type WorkloadHistorySeries,
@@ -48,10 +48,29 @@ function MiniSmoothChart({
   loading,
 }: MiniSmoothChartProps) {
   const uid = useId().replace(/:/g, '');
+  const containerRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const [chartWidth, setChartWidth] = useState(280);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
-  const W = 280;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setChartWidth(w);
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const nextW = Math.round(entries[0]?.contentRect.width ?? el.getBoundingClientRect().width);
+      if (nextW > 0) setChartWidth(nextW);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const W = Math.max(200, chartWidth);
   const H = 104;
   const padL = 6;
   const padR = 6;
@@ -93,10 +112,17 @@ function MiniSmoothChart({
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (points.length === 0 || !svgRef.current) return;
     const rect = svgRef.current.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const relX = ((e.clientX - rect.left) / rect.width) * W;
-    const clampedX = Math.min(padL + plotW, Math.max(padL, relX));
-    const idx = Math.round(((clampedX - padL) / plotW) * Math.max(0, points.length - 1));
+    const idx = resolveHoverPointIndex({
+      clientX: e.clientX,
+      rectLeft: rect.left,
+      rectWidth: rect.width,
+      rectHeight: rect.height,
+      viewBoxW: W,
+      viewBoxH: H,
+      padL,
+      plotW,
+      count: points.length,
+    });
     setHoverIdx(idx);
   };
 
@@ -126,22 +152,23 @@ function MiniSmoothChart({
         </div>
       </div>
 
-      {loading && points.length === 0 ? (
-        <div className="flex h-[104px] items-center justify-center rounded-lg bg-well/60 text-[11px] text-muted">
-          拉取监控指标...
-        </div>
-      ) : points.length === 0 ? (
-        <div className="flex h-[104px] items-center justify-center rounded-lg bg-well/60 text-[11px] text-muted">
-          暂无容器监控数据
-        </div>
-      ) : (
-        <svg
-          ref={svgRef}
-          viewBox={`0 0 ${W} ${H}`}
-          className={`h-[104px] w-full cursor-crosshair select-none overflow-visible transition-opacity ${loading ? 'opacity-60' : ''}`}
-          onMouseMove={handleMouseMove}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
+      <div ref={containerRef} className="w-full">
+        {loading && points.length === 0 ? (
+          <div className="flex h-[104px] items-center justify-center rounded-lg bg-well/60 text-[11px] text-muted">
+            拉取监控指标...
+          </div>
+        ) : points.length === 0 ? (
+          <div className="flex h-[104px] items-center justify-center rounded-lg bg-well/60 text-[11px] text-muted">
+            暂无容器监控数据
+          </div>
+        ) : (
+          <svg
+            ref={svgRef}
+            viewBox={`0 0 ${W} ${H}`}
+            className={`block h-[104px] w-full cursor-crosshair select-none overflow-visible transition-opacity ${loading ? 'opacity-60' : ''}`}
+            onMouseMove={handleMouseMove}
+            onMouseLeave={() => setHoverIdx(null)}
+          >
           <defs>
             <linearGradient id={`mini-grad-${uid}`} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor={colorVar} stopOpacity="0.26" />
@@ -215,8 +242,9 @@ function MiniSmoothChart({
               fill={colorVar}
             />
           ) : null}
-        </svg>
-      )}
+          </svg>
+        )}
+      </div>
     </div>
   );
 }

@@ -1,5 +1,7 @@
 import {
   AlertCircle,
+  Archive,
+  ArchiveRestore,
   ArrowDown,
   Bot,
   Boxes,
@@ -8,6 +10,7 @@ import {
   ChevronDown,
   Clock,
   Cpu,
+  Download,
   Edit3,
   FileDown,
   FlaskConical,
@@ -15,6 +18,7 @@ import {
   Layers,
   Loader2,
   Lock,
+  Microscope,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -22,6 +26,7 @@ import {
   Plus,
   Search,
   Send,
+  Settings2,
   ShieldCheck,
   Sparkles,
   Square,
@@ -30,9 +35,32 @@ import {
   Wrench,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { WRITE_TOOLS, getAgentProfile } from '@/config/brand';
+import {
+  DEFAULT_GUARD_STATUS,
+  DEEP_MODE_PROMPT_PREFIX,
+  fetchGuardModeStatus,
+  formatDeepModeRemaining,
+  setGuardMode,
+  type GuardModeStatus,
+} from '@/lib/guardApi';
+import {
+  AUTO_ARCHIVE_OPTIONS,
+  archiveOlderSessionsInState,
+  archiveSessionInState,
+  buildArchiveIndexMarkdown,
+  getArchiveReason,
+  groupArchivedByMonth,
+  loadArchiveState,
+  partitionSessions,
+  restoreSessionInState,
+  saveArchiveState,
+  type AutoArchiveDays,
+  type SessionArchiveState,
+} from '@/lib/sessionArchive';
 import { resourceTargetToHeadlampPath } from '@/lib/headlampLink';
 import type { ApprovalPayload } from '@/lib/kagentApi';
 import {
@@ -76,6 +104,8 @@ interface ChatWorkspaceProps {
   onOpenModelConfig: () => void;
   onOpenFaultDrill: () => void;
   onOpenHeadlamp: (path?: string) => void;
+  prefillPrompt?: string;
+  prefillNonce?: number;
   onSubmitApproval: (
     approval: PendingApproval,
     payload: ApprovalPayload,
@@ -105,6 +135,8 @@ export function ChatWorkspace({
   onOpenModelConfig,
   onOpenFaultDrill,
   onOpenHeadlamp,
+  prefillPrompt,
+  prefillNonce = 0,
   onSubmitApproval,
 }: ChatWorkspaceProps) {
   const [sidebarOpen, setSidebarOpen] = useState(() =>
@@ -124,7 +156,89 @@ export function ChatWorkspace({
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [streamClockMs, setStreamClockMs] = useState(0);
   const [streamDeltaMs, setStreamDeltaMs] = useState(0);
+  const [guardStatus, setGuardStatus] = useState<GuardModeStatus>(DEFAULT_GUARD_STATUS);
+  const [switchingGuardMode, setSwitchingGuardMode] = useState(false);
+  const [guardModeError, setGuardModeError] = useState<string | null>(null);
+  const [sessionScope, setSessionScope] = useState<'active' | 'archived'>('active');
+  const [archiveState, setArchiveState] = useState<SessionArchiveState>(() => loadArchiveState());
+  const [archivePolicyOpen, setArchivePolicyOpen] = useState(false);
+  const [archiveFeedback, setArchiveFeedback] = useState<string | null>(null);
+  const [archiveNowMs, setArchiveNowMs] = useState(() => Date.now());
   const isBusyStreaming = isStreaming || submittingApproval;
+
+  useEffect(() => {
+    const id = window.setInterval(() => setArchiveNowMs(Date.now()), 5 * 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const updateArchiveState = (next: SessionArchiveState) => {
+    setArchiveState(next);
+    saveArchiveState(next);
+  };
+
+  const showArchiveHint = (msg: string) => {
+    setArchiveFeedback(msg);
+    window.setTimeout(() => setArchiveFeedback(null), 2600);
+  };
+
+  const handleArchiveSession = (sessionId: string) => {
+    if (pendingSessionIds.has(sessionId)) return;
+    updateArchiveState(archiveSessionInState(archiveState, sessionId));
+    showArchiveHint('已移入归档库，随时可翻看或还原');
+  };
+
+  const handleRestoreSession = (sessionId: string) => {
+    updateArchiveState(restoreSessionInState(archiveState, sessionId));
+    showArchiveHint('已还原到活跃列表并固定');
+  };
+
+  const handleBulkArchiveOld = () => {
+    const hours = archiveState.autoArchiveDays > 0 ? archiveState.autoArchiveDays * 24 : 24;
+    const { nextState, newlyArchivedCount } = archiveOlderSessionsInState(
+      sessions,
+      archiveState,
+      pendingSessionIds,
+      activeSession?.id,
+      hours,
+      Date.now(),
+    );
+    updateArchiveState(nextState);
+    showArchiveHint(
+      newlyArchivedCount > 0
+        ? `已归档 ${newlyArchivedCount} 条历史会话`
+        : '当前没有符合条件的可归档旧会话',
+    );
+  };
+
+  useEffect(() => {
+    let active = true;
+    const syncGuard = () => {
+      void fetchGuardModeStatus().then((st) => {
+        if (active) setGuardStatus(st);
+      });
+    };
+    syncGuard();
+    const timer = window.setInterval(syncGuard, 25_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const handleToggleTriageMode = async () => {
+    if (switchingGuardMode) return;
+    const nextMode = guardStatus.mode === 'deep' ? 'standard' : 'deep';
+    setSwitchingGuardMode(true);
+    setGuardModeError(null);
+    try {
+      const updated = await setGuardMode(nextMode, 15);
+      setGuardStatus(updated);
+    } catch (err) {
+      setGuardModeError(err instanceof Error ? err.message : '模式切换失败');
+    } finally {
+      setSwitchingGuardMode(false);
+    }
+  };
 
   useEffect(() => {
     if (!isBusyStreaming) return;
@@ -155,7 +269,24 @@ export function ChatWorkspace({
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const appliedPrefillNonceRef = useRef(0);
   const agentMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!prefillPrompt || prefillNonce === 0 || appliedPrefillNonceRef.current === prefillNonce) {
+      return;
+    }
+    appliedPrefillNonceRef.current = prefillNonce;
+    const raf = window.requestAnimationFrame(() => {
+      setInput(prefillPrompt);
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(prefillPrompt.length, prefillPrompt.length);
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [prefillPrompt, prefillNonce]);
   const deleteTimerRef = useRef<number | null>(null);
   const [scrolledAwaySessionId, setScrolledAwaySessionId] = useState<string | null>(null);
 
@@ -209,12 +340,24 @@ export function ChatWorkspace({
     };
   }, []);
 
-  const groupedSessions = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const filtered = sessions.filter((s) => {
+  const partitionedSessions = useMemo(() => {
+    const visibleBase = sessions.filter((s) => {
       if (!showSubagentSessions && s.source === 'agent' && s.id !== activeSession?.id) {
         return false;
       }
+      return true;
+    });
+    return partitionSessions(visibleBase, archiveState, pendingSessionIds, archiveNowMs);
+  }, [sessions, showSubagentSessions, activeSession?.id, archiveState, pendingSessionIds, archiveNowMs]);
+
+  const activeSessionArchiveReason = useMemo(() => {
+    if (!activeSession) return null;
+    return getArchiveReason(activeSession, archiveState, pendingSessionIds, archiveNowMs);
+  }, [activeSession, archiveState, pendingSessionIds, archiveNowMs]);
+
+  const groupedSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = partitionedSessions.active.filter((s) => {
       if (!q) return true;
       return (
         getSessionTitle(s).toLowerCase().includes(q) ||
@@ -233,7 +376,31 @@ export function ChatWorkspace({
       }
     }
     return { today, earlier };
-  }, [sessions, searchQuery, showSubagentSessions, activeSession?.id, getSessionTitle, todayStartMs]);
+  }, [partitionedSessions, searchQuery, getSessionTitle, todayStartMs]);
+
+  const groupedArchivedSessions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = partitionedSessions.archived.filter(({ session }) => {
+      if (!q) return true;
+      return (
+        getSessionTitle(session).toLowerCase().includes(q) ||
+        session.name.toLowerCase().includes(q)
+      );
+    });
+    return groupArchivedByMonth(filtered);
+  }, [partitionedSessions, searchQuery, getSessionTitle]);
+
+  const handleExportArchiveMarkdown = () => {
+    const md = buildArchiveIndexMarkdown(partitionedSessions.archived, getSessionTitle);
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kubesight-session-archive-${new Date().toISOString().slice(0, 10)}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showArchiveHint(`已导出 ${partitionedSessions.archived.length} 条归档索引`);
+  };
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -280,7 +447,11 @@ export function ChatWorkspace({
     if (!text || isStreaming) return;
     setInput('');
     setScrolledAwaySessionId(null);
-    await onSendMessage(text);
+    const outgoing =
+      guardStatus.mode === 'deep' && !text.startsWith('[详细排障模式')
+        ? `${DEEP_MODE_PROMPT_PREFIX}${text}`
+        : text;
+    await onSendMessage(outgoing);
   };
 
   const handleCommitRename = async (sid: string) => {
@@ -415,15 +586,115 @@ export function ChatWorkspace({
         </button>
       </div>
 
-      {/* Search Sessions & Subagent Toggle */}
+      {/* Active / Archive Vault Switcher + Policy + Search */}
       <div className="space-y-2 px-3 pt-2.5 pb-1.5">
+        <div className="flex items-center gap-1">
+          <div className="grid flex-1 grid-cols-2 rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]">
+            <button
+              type="button"
+              onClick={() => setSessionScope('active')}
+              className={`ks-tap inline-flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
+                sessionScope === 'active'
+                  ? 'bg-surface text-ink shadow-2xs'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              <span>活跃</span>
+              <span className="font-mono text-[10px] opacity-75">
+                {partitionedSessions.active.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSessionScope('archived')}
+              className={`ks-tap inline-flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
+                sessionScope === 'archived'
+                  ? 'bg-surface text-ink shadow-2xs'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              <Archive className="h-3 w-3" />
+              <span>归档库</span>
+              <span className="font-mono text-[10px] opacity-75">
+                {partitionedSessions.archived.length}
+              </span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setArchivePolicyOpen((v) => !v)}
+            title="配置定期自动归档策略"
+            className={`ks-tap inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg border transition-colors ${
+              archivePolicyOpen
+                ? 'border-line-strong bg-surface text-ink'
+                : 'border-line-subtle bg-well text-muted hover:border-line-strong hover:text-ink'
+            }`}
+          >
+            <Settings2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {archivePolicyOpen && (
+          <div className="space-y-2 rounded-lg border border-line-subtle bg-surface p-2.5 text-[11px] animate-fade-in">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-ink">定期自动归档策略</span>
+              <span className="text-[10px] text-muted">待审批自动跳过</span>
+            </div>
+            <select
+              aria-label="自动归档周期"
+              value={archiveState.autoArchiveDays}
+              onChange={(e) => {
+                const days = Number(e.target.value) as AutoArchiveDays;
+                updateArchiveState({ ...archiveState, autoArchiveDays: days });
+                showArchiveHint(
+                  days === 0 ? '已关闭自动归档' : `已设为超过 ${days} 天自动归档`,
+                );
+              }}
+              className="h-7 w-full rounded-md border border-line bg-well px-2 text-[11.5px] text-ink focus:border-line-strong focus:outline-none"
+            >
+              {AUTO_ARCHIVE_OPTIONS.map((opt) => (
+                <option key={opt.days} value={opt.days}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleBulkArchiveOld}
+                className="ks-tap flex-1 rounded-md border border-line bg-well px-2 py-1 font-medium text-ink-2 hover:border-line-strong hover:text-ink"
+              >
+                立即归档旧会话
+              </button>
+              {partitionedSessions.archived.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportArchiveMarkdown}
+                  title="导出归档会话索引为 Markdown"
+                  className="ks-tap inline-flex items-center gap-1 rounded-md border border-line bg-well px-2 py-1 text-ink-2 hover:border-line-strong hover:text-ink"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>导出</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {archiveFeedback && (
+          <div className="rounded-md border border-ok-line bg-ok-soft px-2.5 py-1 text-[11px] text-ok-ink animate-fade-in">
+            {archiveFeedback}
+          </div>
+        )}
+
         <div className="flex items-center gap-2 rounded-md border border-line-subtle bg-surface px-2.5 py-1.5">
           <Search className="h-3.5 w-3.5 text-muted" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="筛选历史会话..."
+            placeholder={sessionScope === 'archived' ? '搜索归档会话...' : '筛选活跃会话...'}
             className="w-full bg-transparent text-[12px] text-ink placeholder:text-muted focus:outline-none"
           />
           {searchQuery && (
@@ -452,32 +723,195 @@ export function ChatWorkspace({
         )}
       </div>
 
-      {/* Sessions List */}
+      {/* Sessions List (Active vs Archived Vault) */}
       <div className="flex-1 space-y-4 overflow-y-auto px-2 py-2">
-        {[
-          { label: '今天', items: groupedSessions.today },
-          { label: '更早记录', items: groupedSessions.earlier },
-        ].map(
-          (group) =>
-            group.items.length > 0 && (
-              <div key={group.label}>
+        {sessionScope === 'active' ? (
+          <>
+            {[
+              { label: '今天', items: groupedSessions.today },
+              { label: '更早记录', items: groupedSessions.earlier },
+            ].map(
+              (group) =>
+                group.items.length > 0 && (
+                  <div key={group.label}>
+                    <div className="px-2 pb-1 text-[10.5px] font-medium text-muted">
+                      {group.label}
+                    </div>
+                    <div className="space-y-0.5">
+                      {group.items.map((sess) => {
+                        const isActive = activeSession?.id === sess.id;
+                        const isPending = pendingSessionIds.has(sess.id);
+                        const isSubagent = sess.source === 'agent';
+                        const title = getSessionTitle(sess);
+                        const isAlert =
+                          !isSubagent &&
+                          (sess.name.includes('Prometheus') ||
+                            sess.name.includes('告警') ||
+                            title.startsWith('告警'));
+                        const isEditing = editingSessionId === sess.id;
+                        const isConfirmingDelete = confirmDeleteId === sess.id;
+
+                        return (
+                          <div
+                            key={sess.id}
+                            className={`group relative flex items-center rounded-lg px-2 py-2 transition-colors ${
+                              isActive
+                                ? 'bg-surface text-ink shadow-2xs ring-1 ring-inset ring-line-subtle'
+                                : 'text-ink-2 hover:bg-chip hover:text-ink'
+                            }`}
+                          >
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingTitle}
+                                onChange={(e) => setEditingTitle(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                  if (e.key === 'Enter') void handleCommitRename(sess.id);
+                                  if (e.key === 'Escape') setEditingSessionId(null);
+                                }}
+                                onBlur={() => void handleCommitRename(sess.id)}
+                                className="w-full rounded border border-line-strong bg-surface px-1.5 py-0.5 text-[12.5px] text-ink focus:outline-none"
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                title={title}
+                                onClick={() => {
+                                  setScrolledAwaySessionId(null);
+                                  onSelectSession(sess);
+                                  if (window.innerWidth < 768) setSidebarOpen(false);
+                                }}
+                                className="flex min-w-0 flex-1 flex-col text-left"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  {isPending && (
+                                    <span
+                                      title="有待审批操作"
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn"
+                                    />
+                                  )}
+                                  <span className="truncate text-[12.5px] font-medium">
+                                    {title}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
+                                  <span>{formatRelativeTime(sess.updated_at)}</span>
+                                  {isSubagent && (
+                                    <span className="rounded bg-chip px-1 text-[9.5px] text-muted">
+                                      子任务
+                                    </span>
+                                  )}
+                                  {isAlert && (
+                                    <span className="rounded bg-err-soft px-1 text-[9.5px] text-err-ink">
+                                      告警
+                                    </span>
+                                  )}
+                                  {isPending && (
+                                    <span className="rounded bg-warn-soft px-1 text-[9.5px] text-warn-ink">
+                                      待审批
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            )}
+
+                            {!isEditing && (
+                              <div
+                                className={`ml-1 shrink-0 items-center gap-0.5 ${
+                                  isConfirmingDelete ? 'flex' : 'hidden group-hover:flex'
+                                }`}
+                              >
+                                {!isConfirmingDelete && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isPending}
+                                      title={isPending ? '含待审批变更，处理后再归档' : '归档此会话'}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleArchiveSession(sess.id);
+                                      }}
+                                      className="ks-tap rounded p-1 text-muted hover:bg-chip-hover hover:text-ink disabled:opacity-35"
+                                    >
+                                      <Archive className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="重命名"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setEditingSessionId(sess.id);
+                                        setEditingTitle(title);
+                                      }}
+                                      className="ks-tap rounded p-1 text-muted hover:bg-chip-hover hover:text-ink"
+                                    >
+                                      <Edit3 className="h-3 w-3" />
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  title={isConfirmingDelete ? '再次点击确认删除' : '删除会话'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleRequestDelete(sess.id);
+                                  }}
+                                  className={`ks-tap rounded px-1 py-0.5 ${
+                                    isConfirmingDelete
+                                      ? 'bg-err-soft text-[10.5px] font-medium text-err-ink'
+                                      : 'p-1 text-muted hover:bg-err-soft hover:text-err-ink'
+                                  }`}
+                                >
+                                  {isConfirmingDelete ? '确认删除' : <Trash2 className="h-3 w-3" />}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ),
+            )}
+
+            {groupedSessions.today.length === 0 && groupedSessions.earlier.length === 0 && (
+              <div className="px-3 py-8 text-center text-[12px] text-muted">
+                {searchQuery ? '未找到匹配的活跃会话' : '暂无活跃会话，点击上方新建或查看归档库'}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="flex items-center justify-between rounded-lg border border-line-subtle bg-well/70 px-2.5 py-1.5 text-[10.5px] text-muted">
+              <span>
+                {archiveState.autoArchiveDays > 0
+                  ? `定期策略：超 ${archiveState.autoArchiveDays} 天自动归档`
+                  : '定期策略：仅手动归档'}
+              </span>
+              {partitionedSessions.archived.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportArchiveMarkdown}
+                  className="inline-flex items-center gap-1 font-medium text-ink-2 hover:text-ink"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>导出索引</span>
+                </button>
+              )}
+            </div>
+
+            {groupedArchivedSessions.map((monthGrp) => (
+              <div key={monthGrp.monthKey}>
                 <div className="px-2 pb-1 text-[10.5px] font-medium text-muted">
-                  {group.label}
+                  {monthGrp.label} ({monthGrp.items.length})
                 </div>
                 <div className="space-y-0.5">
-                  {group.items.map((sess) => {
+                  {monthGrp.items.map(({ session: sess, reason }) => {
                     const isActive = activeSession?.id === sess.id;
-                    const isPending = pendingSessionIds.has(sess.id);
-                    const isSubagent = sess.source === 'agent';
                     const title = getSessionTitle(sess);
-                    const isAlert =
-                      !isSubagent &&
-                      (sess.name.includes('Prometheus') ||
-                        sess.name.includes('告警') ||
-                        title.startsWith('告警'));
-                    const isEditing = editingSessionId === sess.id;
                     const isConfirmingDelete = confirmDeleteId === sess.id;
-
                     return (
                       <div
                         key={sess.id}
@@ -487,112 +921,74 @@ export function ChatWorkspace({
                             : 'text-ink-2 hover:bg-chip hover:text-ink'
                         }`}
                       >
-                        {isEditing ? (
-                          <input
-                            type="text"
-                            autoFocus
-                            value={editingTitle}
-                            onChange={(e) => setEditingTitle(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                              if (e.key === 'Enter') void handleCommitRename(sess.id);
-                              if (e.key === 'Escape') setEditingSessionId(null);
-                            }}
-                            onBlur={() => void handleCommitRename(sess.id)}
-                            className="w-full rounded border border-line-strong bg-surface px-1.5 py-0.5 text-[12.5px] text-ink focus:outline-none"
-                          />
-                        ) : (
-                          <button
-                            type="button"
-                            title={title}
-                            onClick={() => {
-                              setScrolledAwaySessionId(null);
-                              onSelectSession(sess);
-                              if (window.innerWidth < 768) setSidebarOpen(false);
-                            }}
-                            className="flex min-w-0 flex-1 flex-col text-left"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              {isPending && (
-                                <span
-                                  title="有待审批操作"
-                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn"
-                                />
-                              )}
-                              <span className="truncate text-[12.5px] font-medium">
-                                {title}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
-                              <span>{formatRelativeTime(sess.updated_at)}</span>
-                              {isSubagent && (
-                                <span className="rounded bg-chip px-1 text-[9.5px] text-muted">
-                                  子任务
-                                </span>
-                              )}
-                              {isAlert && (
-                                <span className="rounded bg-err-soft px-1 text-[9.5px] text-err-ink">
-                                  告警
-                                </span>
-                              )}
-                              {isPending && (
-                                <span className="rounded bg-warn-soft px-1 text-[9.5px] text-warn-ink">
-                                  待审批
-                                </span>
-                              )}
-                            </div>
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          title={title}
+                          onClick={() => {
+                            setScrolledAwaySessionId(null);
+                            onSelectSession(sess);
+                            if (window.innerWidth < 768) setSidebarOpen(false);
+                          }}
+                          className="flex min-w-0 flex-1 flex-col text-left"
+                        >
+                          <span className="truncate text-[12.5px] font-medium">{title}</span>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
+                            <span>{formatRelativeTime(sess.updated_at)}</span>
+                            <span className="rounded bg-chip px-1 text-[9.5px] text-muted">
+                              {reason === 'auto' ? '自动归档' : '手动归档'}
+                            </span>
+                          </div>
+                        </button>
 
-                        {!isEditing && (
-                          <div
-                            className={`ml-1 shrink-0 items-center gap-0.5 ${
-                              isConfirmingDelete ? 'flex' : 'hidden group-hover:flex'
-                            }`}
-                          >
-                            {!isConfirmingDelete && (
-                              <button
-                                type="button"
-                                title="重命名"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setEditingSessionId(sess.id);
-                                  setEditingTitle(title);
-                                }}
-                                className="ks-tap rounded p-1 text-muted hover:bg-chip-hover hover:text-ink"
-                              >
-                                <Edit3 className="h-3 w-3" />
-                              </button>
-                            )}
+                        <div
+                          className={`ml-1 shrink-0 items-center gap-0.5 ${
+                            isConfirmingDelete ? 'flex' : 'hidden group-hover:flex'
+                          }`}
+                        >
+                          {!isConfirmingDelete && (
                             <button
                               type="button"
-                              title={isConfirmingDelete ? '再次点击确认删除' : '删除会话'}
+                              title="还原到活跃列表"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleRequestDelete(sess.id);
+                                handleRestoreSession(sess.id);
                               }}
-                              className={`ks-tap rounded px-1 py-0.5 ${
-                                isConfirmingDelete
-                                  ? 'bg-err-soft text-[10.5px] font-medium text-err-ink'
-                                  : 'p-1 text-muted hover:bg-err-soft hover:text-err-ink'
-                              }`}
+                              className="ks-tap rounded p-1 text-muted hover:bg-chip-hover hover:text-ink"
                             >
-                              {isConfirmingDelete ? '确认删除' : <Trash2 className="h-3 w-3" />}
+                              <ArchiveRestore className="h-3 w-3" />
                             </button>
-                          </div>
-                        )}
+                          )}
+                          <button
+                            type="button"
+                            title={isConfirmingDelete ? '再次点击确认永久删除' : '永久删除'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRequestDelete(sess.id);
+                            }}
+                            className={`ks-tap rounded px-1 py-0.5 ${
+                              isConfirmingDelete
+                                ? 'bg-err-soft text-[10.5px] font-medium text-err-ink'
+                                : 'p-1 text-muted hover:bg-err-soft hover:text-err-ink'
+                            }`}
+                          >
+                            {isConfirmingDelete ? '确认删除' : <Trash2 className="h-3 w-3" />}
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
               </div>
-            ),
-        )}
+            ))}
 
-        {groupedSessions.today.length === 0 && groupedSessions.earlier.length === 0 && (
-          <div className="px-3 py-8 text-center text-[12px] text-muted">
-            {searchQuery ? '未找到匹配的历史会话' : '暂无会话记录，点击上方新建'}
-          </div>
+            {groupedArchivedSessions.length === 0 && (
+              <div className="px-3 py-8 text-center text-[12px] text-muted">
+                {searchQuery
+                  ? '归档库中未找到匹配会话'
+                  : '归档库为空。悬停活跃会话点击归档图标，或等待超过周期自动收纳入库'}
+              </div>
+            )}
+          </>
         )}
       </div>
     </>
@@ -936,6 +1332,27 @@ export function ChatWorkspace({
           </div>
         </div>
 
+        {activeSession && activeSessionArchiveReason && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-well/80 px-4 py-2 text-[12px] text-ink-2">
+            <div className="flex items-center gap-1.5">
+              <Archive className="h-3.5 w-3.5 text-muted" />
+              <span>
+                当前正在翻看
+                {activeSessionArchiveReason === 'auto' ? '定期自动归档' : '已归档'}
+                会话（完整记录保留于数据库，可随时继续追问或导出简报）
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleRestoreSession(activeSession.id)}
+              className="ks-tap inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-0.5 text-[11.5px] font-medium text-ink hover:border-line-strong"
+            >
+              <ArchiveRestore className="h-3 w-3" />
+              <span>还原到活跃</span>
+            </button>
+          </div>
+        )}
+
         {/* Scrollable Message Stream */}
         <div className="relative flex min-h-0 flex-1 flex-col">
           <div
@@ -1004,9 +1421,22 @@ export function ChatWorkspace({
                     return (
                       <div key={turn.taskId} className="space-y-4 animate-fade-in">
                         {turn.userText && (
-                          <div className="flex justify-end">
+                          <div className="group flex flex-col items-end gap-1">
                             <div className="max-w-[85%] rounded-2xl border border-line bg-surface px-4 py-2.5 text-[13.5px] leading-relaxed text-ink shadow-2xs whitespace-pre-wrap">
                               {turn.userText}
+                            </div>
+                            <div className="flex items-center gap-1 pr-1 text-[11px] text-muted">
+                              {turn.startedAtMs !== undefined && (
+                                <span className="tabular-nums opacity-80">
+                                  {formatRelativeTime(turn.startedAtMs)}
+                                </span>
+                              )}
+                              <CopyTextButton
+                                text={turn.userText}
+                                iconOnly
+                                title="复制消息"
+                                copiedLabel="已复制"
+                              />
                             </div>
                           </div>
                         )}
@@ -1056,14 +1486,6 @@ export function ChatWorkspace({
                                 </span>
                               )}
                             </div>
-
-                            {turn.finalReport && (
-                              <CopyTextButton
-                                text={turn.finalReport}
-                                label="复制结论"
-                                copiedLabel="已复制"
-                              />
-                            )}
                           </div>
 
                           {turn.steps.length > 0 && (
@@ -1075,12 +1497,21 @@ export function ChatWorkspace({
                           )}
 
                           {turn.intermediateReports.map((rep, rIdx) => (
-                            <StructuredReplyCard
-                              key={`${turn.taskId}-rep-${rIdx}`}
-                              content={rep}
-                              isStreaming={false}
-                              label="阶段取证结论"
-                            />
+                            <div key={`${turn.taskId}-rep-${rIdx}`} className="space-y-1">
+                              <StructuredReplyCard
+                                content={rep}
+                                isStreaming={false}
+                                label="阶段取证结论"
+                              />
+                              <div className="flex items-center gap-1 pl-0.5">
+                                <CopyTextButton
+                                  text={rep}
+                                  iconOnly
+                                  title="复制阶段结论"
+                                  copiedLabel="已复制"
+                                />
+                              </div>
+                            </div>
                           ))}
 
                           {turn.approvalReceipts.map((rec) => {
@@ -1142,30 +1573,60 @@ export function ChatWorkspace({
                             parsed.rcaSummary &&
                             turn.intermediateReports.length === 0 &&
                             !turn.finalReport && (
-                              <StructuredReplyCard
-                                content={parsed.rcaSummary}
-                                isStreaming={false}
-                                label="已转交子智能体的取证工单"
-                              />
+                              <div className="space-y-1">
+                                <StructuredReplyCard
+                                  content={parsed.rcaSummary}
+                                  isStreaming={false}
+                                  label="已转交子智能体的取证工单"
+                                />
+                                <div className="flex items-center gap-1 pl-0.5">
+                                  <CopyTextButton
+                                    text={parsed.rcaSummary}
+                                    iconOnly
+                                    title="复制取证内容"
+                                    copiedLabel="已复制"
+                                  />
+                                </div>
+                              </div>
                             )}
 
                           {turn.finalReport && (
-                            <div className="pt-0.5">
+                            <div className="space-y-1 pt-0.5">
                               <StructuredReplyCard
                                 content={turn.finalReport}
                                 isStreaming={isTurnRunning}
                               />
+                              {!isTurnRunning && (
+                                <div className="flex items-center gap-1 pl-0.5 text-[11px] text-muted">
+                                  <CopyTextButton
+                                    text={turn.finalReport}
+                                    iconOnly
+                                    title="复制回复"
+                                    copiedLabel="已复制"
+                                  />
+                                </div>
+                              )}
                             </div>
                           )}
 
                           {turn.errorMessage && (
-                            <div className="flex items-start gap-2.5 rounded-xl border border-err-line bg-err-soft px-4 py-3 text-[13px] text-err-ink">
-                              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-err" />
-                              <div>
-                                <div className="font-medium">执行异常</div>
-                                <div className="mt-0.5 font-mono text-[12px] opacity-90">
-                                  {turn.errorMessage}
+                            <div className="space-y-1">
+                              <div className="flex items-start gap-2.5 rounded-xl border border-err-line bg-err-soft px-4 py-3 text-[13px] text-err-ink">
+                                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-err" />
+                                <div>
+                                  <div className="font-medium">执行异常</div>
+                                  <div className="mt-0.5 font-mono text-[12px] opacity-90">
+                                    {turn.errorMessage}
+                                  </div>
                                 </div>
+                              </div>
+                              <div className="flex items-center gap-1 pl-0.5">
+                                <CopyTextButton
+                                  text={turn.errorMessage}
+                                  iconOnly
+                                  title="复制异常信息"
+                                  copiedLabel="已复制"
+                                />
                               </div>
                             </div>
                           )}
@@ -1213,6 +1674,30 @@ export function ChatWorkspace({
         {/* Bottom Composer */}
         <div className="shrink-0 border-t border-line-subtle bg-canvas px-4 py-3">
           <div className="mx-auto w-full max-w-[820px]">
+            {guardStatus.mode === 'deep' && (
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-line bg-warn-soft/75 px-3 py-1.5 text-[11.5px] text-warn-ink animate-fade-in">
+                <div className="flex items-center gap-1.5">
+                  <Microscope className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    <strong>详细排障模式</strong>已开启（单条 ≤{guardStatus.limits.maxOutputChars.toLocaleString()} 字 · 日志 ≤{guardStatus.limits.maxLogTailLines} 行 · 最多 {guardStatus.limits.maxCallsPerWindow} 步 · Token 消耗会增加，约{' '}
+                    {formatDeepModeRemaining(guardStatus.remainingSeconds)} 后自动回落标准模式）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={switchingGuardMode}
+                  onClick={() => void handleToggleTriageMode()}
+                  className="ks-tap shrink-0 rounded border border-warn-line bg-surface px-2 py-0.5 text-[11px] font-medium text-warn-ink hover:bg-warn-soft disabled:opacity-50"
+                >
+                  切回标准模式
+                </button>
+              </div>
+            )}
+            {guardModeError && (
+              <div className="mb-2 rounded-lg border border-err-line bg-err-soft px-3 py-1.5 text-[11.5px] text-err-ink">
+                {guardModeError}
+              </div>
+            )}
             <div className="flex items-end gap-2 rounded-xl border border-line bg-surface p-2 shadow-2xs transition-colors focus-within:border-line-strong">
               <textarea
                 ref={textareaRef}
@@ -1258,25 +1743,56 @@ export function ChatWorkspace({
                 </button>
               )}
             </div>
-            <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-muted">
-              <span className="inline-flex items-center gap-1.5">
-                {parsed.pendingApproval ? (
-                  <>
-                    <span className="h-1.5 w-1.5 rounded-full bg-warn" />
-                    <span className="text-warn-ink">等待上方人工审批确认</span>
-                  </>
-                ) : isStreaming ? (
-                  <>
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-info" />
-                    <span className="text-info-ink">正在流式取证中</span>
-                  </>
-                ) : (
-                  <>
-                    <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-                    <span>就绪</span>
-                  </>
-                )}
-              </span>
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5">
+                  {parsed.pendingApproval ? (
+                    <>
+                      <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+                      <span className="text-warn-ink">等待上方人工审批确认</span>
+                    </>
+                  ) : isStreaming ? (
+                    <>
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-info" />
+                      <span className="text-info-ink">正在流式取证中</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="h-1.5 w-1.5 rounded-full bg-ok" />
+                      <span>就绪</span>
+                    </>
+                  )}
+                </span>
+
+                <button
+                  type="button"
+                  disabled={switchingGuardMode}
+                  onClick={() => void handleToggleTriageMode()}
+                  title={
+                    guardStatus.mode === 'deep'
+                      ? '当前为详细排障模式（单条 ≤16,000 字 / 日志 ≤300 行 / 最多 18 步），点击立即切回标准省流模式'
+                      : '当前为标准省流模式（单条 ≤4,000 字 / 日志 ≤50 行 / 最多 8 步），疑难故障查不出时点击开启详细排障模式（15 分钟自动回落）'
+                  }
+                  className={`ks-tap inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                    guardStatus.mode === 'deep'
+                      ? 'border-warn-line bg-warn-soft text-warn-ink'
+                      : 'border-line-subtle bg-well text-ink-2 hover:border-line-strong hover:text-ink'
+                  }`}
+                >
+                  {switchingGuardMode ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : guardStatus.mode === 'deep' ? (
+                    <Microscope className="h-3 w-3" />
+                  ) : (
+                    <Zap className="h-3 w-3 text-ok" />
+                  )}
+                  <span>
+                    {guardStatus.mode === 'deep'
+                      ? `详细排障 · ${formatDeepModeRemaining(guardStatus.remainingSeconds)}`
+                      : '标准省流'}
+                  </span>
+                </button>
+              </div>
               <span>写操作受审批门控保护 · 顶部支持一键导出处置简报</span>
             </div>
           </div>

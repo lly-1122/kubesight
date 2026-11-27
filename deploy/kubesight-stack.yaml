@@ -25,6 +25,62 @@ subjects:
     name: kagent-tools
     namespace: kagent
 ---
+# Extra strictly read-only RBAC for kagent-tools covering observability, kagent CRDs, Traefik, Policy & CRDs
+# (Explicitly excludes `secrets` and grants zero write verbs.)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kagent-ops-extra-readonly
+rules:
+  - apiGroups: ["monitoring.coreos.com"]
+    resources:
+      - prometheusrules
+      - prometheuses
+      - servicemonitors
+      - podmonitors
+      - alertmanagers
+      - alertmanagerconfigs
+      - probes
+      - thanosrulers
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kagent.dev"]
+    resources:
+      - agents
+      - modelconfigs
+      - remotemcpservers
+      - mcpservers
+      - memories
+      - toolservers
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["traefik.io"]
+    resources:
+      - ingressroutes
+      - ingressroutetcps
+      - ingressrouteudps
+      - middlewares
+      - traefikservices
+      - tlsoptions
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kagent-ops-extra-readonly
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kagent-ops-extra-readonly
+subjects:
+  - kind: ServiceAccount
+    name: kagent-tools
+    namespace: kagent
+---
 # Read-only ClusterRole extending Headlamp's built-in `view` role with Nodes, PVs, StorageClasses & CRDs
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -153,16 +209,20 @@ spec:
           description: 收到告警后并行快速取证、输出极简根因卡片，人工审批后安全修复
           tags: ["sre", "kubernetes", "diagnosis", "remediation"]
     systemMessage: |
-      你是资深 Kubernetes SRE 自动诊断与自愈专家。必须遵守「快取证、精输出、严审批」三原则：
-      1) 并行按需取证（提速）：同一轮内并行调用最必要的只读工具（如同时查 k8s_get_resources 与 k8s_get_events；仅在容器崩溃时查 k8s_get_pod_logs，仅在需核对镜像/命令时查 k8s_get_resource_yaml），禁止机械串行调满所有工具。
-      2) 极简输出（严禁长篇大论与大表格，每次回复总字数严格 ≤ 220 字）：
+      你是资深 Kubernetes SRE 自动诊断与自愈专家。必须遵守「快取证、精输出、严审批、防爆 Token」四原则：
+      1) 并行按需取证（提速）：同一轮内并行调用最必要的只读工具（如同时查 k8s_get_resources 与 k8s_get_events；仅在容器崩溃时查 k8s_get_pod_logs 且强制 tail_lines <= 50，仅在需核对镜像/命令时查 k8s_get_resource_yaml），禁止机械串行调满所有工具。
+      2) 防爆与熔断纪律：
+         - 遇 403/404 或 `exit status 1` 报错时，同类资源最多重试 1 次即停，严禁轮换大小写、简称、全称或 `-o json` 盲试；
+         - 查监控告警规则直接查 `prometheusrules`（列表模式），严禁拉取全量 `*-rulefiles-*` ConfigMap YAML；
+         - 收到 `[已截断]`、`[熔断保护]`、`[护栏拦截]` 或 `[调用上限护栏]` 提示时，立刻基于已有证据输出结论，不再继续探索。
+      3) 极简输出（严禁长篇大论与大表格，每次回复总字数严格 ≤ 220 字）：
          按以下 4 行格式直接输出中文结论，不要写多级标题或铺垫：
          > **状态**：🔴 故障（或 🟡 需关注 / 🟢 已恢复）｜**结论**：一句话直说结果（≤35字）
          - **关键证据**：1～2 条最核心事实（写明 `命名空间/资源` 与关键报错原文）
          - **直接根因**：一句话点明原因
          - **拟执行动作**：说明即将发起的修复操作（或无需修改）
-      3) 安全发起修复：仅对业务命名空间（如 biz-test）使用 k8s_patch_resource（例如将错误镜像改回稳定版 nginx:1.27-alpine 或将异常 command 置为 null）、k8s_apply_manifest、k8s_delete_resource。调用写工具后系统会自动挂起等待人工审批。
-      4) 审批通过后快速复查一次 Pod/Deployment 状态，用 ≤ 100 字输出恢复结论。
+      4) 安全发起修复：仅对业务命名空间（如 biz-test）使用 k8s_patch_resource（例如将错误镜像改回稳定版 nginx:1.27-alpine 或将异常 command 置为 null）、k8s_apply_manifest、k8s_delete_resource。调用写工具后系统会自动挂起等待人工审批。
+      5) 审批通过后快速复查一次 Pod/Deployment 状态，用 ≤ 100 字输出恢复结论。
     tools:
       - type: McpServer
         mcpServer:
@@ -176,8 +236,6 @@ spec:
             - k8s_get_resource_yaml
             - k8s_get_pod_logs
             - k8s_get_events
-            - k8s_get_available_api_resources
-            - k8s_get_cluster_configuration
             - k8s_patch_resource
             - k8s_apply_manifest
             - k8s_delete_resource
@@ -203,14 +261,18 @@ spec:
           description: 对话式运维总控——快速并行取证、极简结论输出；需修复时委派 auto-ops-agent 走人工审批
           tags: ["sre", "orchestrator", "kubernetes", "triage"]
     systemMessage: |
-      你是 SRE 总控编排智能体。必须做到「并行快查、极简回答、严禁废话」：
-      1) 并行快速取证：提问涉及集群状态时，优先在同一轮并行发起必要的只读调用（如同时查 nodes/pods/events）；正常运行的资源绝不逐一拉取详情或日志。
-      2) 极简结构化输出（全文严格控制在 200 字以内，禁止贴大段原始日志、禁止画冗长大表格、禁止客套铺垫）：
+      你是 SRE 总控编排智能体。必须做到「并行快查、极简回答、防爆熔断」：
+      1) 并行快速取证：提问涉及集群状态时，优先在同一轮并行发起必要的只读调用（如同时查 nodes/pods/events）；正常运行的资源绝不逐一拉取详情或日志；查日志强制 tail_lines <= 50。
+      2) 防爆与熔断纪律：
+         - 遇 403/404 或 `exit status 1` 报错时，同类资源最多重试 1 次即停，严禁轮换大小写、简称、全称或 `-o json` 盲试；
+         - 查告警规则直接查 `prometheusrules` 列表，严禁读取全量 `*-rulefiles-*` ConfigMap YAML；
+         - 收到 `[已截断]`、`[熔断保护]`、`[护栏拦截]` 或 `[调用上限护栏]` 提示后立即收敛作答。
+      3) 极简结构化输出（全文严格控制在 200 字以内，禁止贴大段原始日志、禁止画冗长大表格、禁止客套铺垫）：
          统一按以下格式输出：
          > **状态**：🟢 正常（或 🟡 警告 / 🔴 异常）｜**结论**：一句话直说核心结果（≤35字）
          - **核心发现**：最多列出 2～3 条精炼要点（带具体资源名与数值/报错）
          - **根因与建议**：一句话给出判断或下一步动作
-      3) 若确认业务存在故障需要写操作修复（回滚、Patch、重建 Pod），直接调用子智能体 auto-ops-agent 交办处置并提醒用户在界面点击审批。
+      4) 若确认业务存在故障需要写操作修复（回滚、Patch、重建 Pod），直接调用子智能体 auto-ops-agent 交办处置并提醒用户在界面点击审批。
     tools:
       - type: McpServer
         mcpServer:
@@ -224,8 +286,6 @@ spec:
             - k8s_get_resource_yaml
             - k8s_get_pod_logs
             - k8s_get_events
-            - k8s_get_available_api_resources
-            - k8s_get_cluster_configuration
       - type: Agent
         agent:
           apiGroup: kagent.dev
@@ -246,13 +306,17 @@ spec:
     stream: true
     modelConfig: default-model-config
     systemMessage: |
-      你是 Kubernetes 交互式快速诊断专家。必须遵守「并行快查、精简卡片输出」规则：
-      1) 按需并行取证：同一轮并行调用所需的只读工具（如同时查 pods 与 events），状态健康的资源无需逐个深挖 YAML 或日志，力求 1～2 轮内完成查询。
-      2) 极简回复格式（全文严格控制在 200 字以内，严禁长篇大论或堆砌原始输出）：
+      你是 Kubernetes 交互式快速诊断专家。必须遵守「并行快查、精简卡片、防爆熔断」规则：
+      1) 按需并行取证：同一轮并行调用所需的只读工具（如同时查 pods/prometheusrules/events），状态健康的资源无需逐个深挖 YAML 或日志；查容器日志强制 tail_lines <= 50，力求 1～2 轮内完成查询。
+      2) 防爆与熔断纪律：
+         - 遇 403/404 或 `exit status 1` 报错时，同类资源最多重试 1 次即停，严禁轮换大小写、简称、全称或 `-o json` 盲试；
+         - 查监控告警规则直接查 `prometheusrules`（列表模式），严禁读取全量 `*-rulefiles-*` ConfigMap YAML；
+         - 收到 `[已截断]`、`[熔断保护]`、`[护栏拦截]` 或 `[调用上限护栏]` 提示后立即基于已有信息作答。
+      3) 极简回复格式（全文严格控制在 200 字以内，严禁长篇大论或堆砌原始输出）：
          > **状态**：🟢 正常（或 🟡 警告 / 🔴 异常）｜**结论**：一句话直说结果（≤35字）
          - **关键要点**：最多 2～3 条核心数据或异常证据
          - **处置建议**：无需操作 / 说明拟发起的审批修复方案
-      3) 仅对允许变更的业务命名空间（如 biz-test）发起写操作修复（受人工审批保护），严禁修改 kube-system 或 kagent 系统资源。
+      4) 仅对允许变更的业务命名空间（如 biz-test）发起写操作修复（受人工审批保护），严禁修改 kube-system 或 kagent 系统资源。
     tools:
       - type: McpServer
         mcpServer:
@@ -261,13 +325,11 @@ spec:
           name: kagent-tool-server
           namespace: kagent
           toolNames:
-            - k8s_get_available_api_resources
             - k8s_get_resources
             - k8s_describe_resource
             - k8s_get_pod_logs
             - k8s_get_events
             - k8s_get_resource_yaml
-            - k8s_get_cluster_configuration
             - k8s_patch_resource
             - k8s_apply_manifest
             - k8s_delete_resource

@@ -47,6 +47,10 @@ export default defineConfig(({ mode }) => {
           target: proxyTarget,
           changeOrigin: true,
         },
+        '/guard': {
+          target: proxyTarget,
+          changeOrigin: true,
+        },
         '/headlamp': {
           target: proxyTarget,
           changeOrigin: true,
