@@ -11,14 +11,21 @@ metadata:
   namespace: kagent
 data:
   dispatcher.py: |
-    import collections, json, os, ssl, threading, time, urllib.request, urllib.parse, uuid
+    import collections, datetime, json, os, re, ssl, threading, time, urllib.request, urllib.parse, uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     KAGENT_A2A_URL = os.getenv("KAGENT_A2A_URL", "http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/auto-ops-agent/")
+    KAGENT_API_BASE = os.getenv("KAGENT_API_BASE", "").strip().rstrip("/")
+    if not KAGENT_API_BASE:
+        _idx = KAGENT_A2A_URL.find("/api/")
+        KAGENT_API_BASE = (KAGENT_A2A_URL[:_idx] + "/api") if _idx > 0 else "http://kagent-controller.kagent.svc.cluster.local:8083/api"
+    KAGENT_USER_ID = os.getenv("KAGENT_USER_ID", "admin@kagent.dev")
     COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "300"))
     TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "")
     KUBESIGHT_URL = os.getenv("KUBESIGHT_URL", "").strip().rstrip("/") or "http://localhost"
+    HISTORY_FILE = os.getenv("HISTORY_FILE", "/tmp/alert-history.json")
+    BACKFILL_LIMIT = int(os.getenv("BACKFILL_LIMIT", "30"))
 
     K8S_API = "https://kubernetes.default.svc.cluster.local"
     SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -30,6 +37,8 @@ data:
     seen_alerts = {}
     history_lock = threading.Lock()
     alert_history = collections.deque(maxlen=100)
+    backfill_lock = threading.Lock()
+    last_backfill_at = 0.0
 
     def _clean_field(mapping, key, default=""):
         val = mapping.get(key)
@@ -37,6 +46,195 @@ data:
             return default
         text = str(val).strip()
         return text if text else default
+
+    def _save_history_locked():
+        if not HISTORY_FILE:
+            return
+        try:
+            parent = os.path.dirname(HISTORY_FILE)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = HISTORY_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(list(alert_history), f, ensure_ascii=False)
+            os.replace(tmp_path, HISTORY_FILE)
+        except Exception as e:
+            print("[DISPATCHER] save history warn: " + str(e), flush=True)
+
+    def _load_history_from_disk():
+        if not HISTORY_FILE or not os.path.exists(HISTORY_FILE):
+            return
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                items = json.load(f)
+            if isinstance(items, list):
+                with history_lock:
+                    alert_history.clear()
+                    for item in items[-100:]:
+                        if isinstance(item, dict) and item.get("alertname"):
+                            alert_history.append(item)
+                print(f"[DISPATCHER] loaded {len(alert_history)} alerts from disk", flush=True)
+        except Exception as e:
+            print("[DISPATCHER] load history warn: " + str(e), flush=True)
+
+    def _parse_iso_unix(ts_str):
+        if not ts_str or not isinstance(ts_str, str):
+            return int(time.time())
+        try:
+            s = ts_str.strip()
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            # Trim sub-microsecond nanoseconds from Go timestamps
+            s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+            return int(datetime.datetime.fromisoformat(s).timestamp())
+        except Exception:
+            return int(time.time())
+
+    def _extract_prompt_fields(prompt_text):
+        if not prompt_text:
+            return None
+        m_alert = re.search(r"-\s*告警(?:名称)?\s*[:：]\s*([^\r\n]+)", prompt_text)
+        if not m_alert:
+            return None
+        def _field(label):
+            m = re.search(r"-\s*" + label + r"\s*[:：]\s*([^\r\n]+)", prompt_text)
+            if not m:
+                return ""
+            val = m.group(1).strip()
+            return "" if val in ("-", "None", "null", "cluster") else val
+        return {
+            "alertname": m_alert.group(1).strip(),
+            "severity": _field("级别") or "warning",
+            "namespace": _field("命名空间"),
+            "pod": _field("Pod"),
+            "summary": _field("摘要"),
+            "description": _field("详情"),
+        }
+
+    def _kagent_get_json(path, timeout=8):
+        req = urllib.request.Request(
+            KAGENT_API_BASE + path,
+            headers={"Accept": "application/json", "X-User-Id": KAGENT_USER_ID},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+
+    def backfill_from_kagent(force=False):
+        global last_backfill_at
+        if not backfill_lock.acquire(blocking=False):
+            return
+        try:
+            now = time.time()
+            if not force and (now - last_backfill_at) < 30:
+                return
+            last_backfill_at = now
+            agent_name = KAGENT_A2A_URL.rstrip("/").split("/")[-1] or "auto-ops-agent"
+            try:
+                sess_resp = _kagent_get_json("/sessions", timeout=8)
+                sessions = sess_resp.get("data") if isinstance(sess_resp, dict) else sess_resp
+                if not isinstance(sessions, list):
+                    return
+                candidates = []
+                for s in sessions:
+                    if not isinstance(s, dict):
+                        continue
+                    if s.get("source") == "agent":
+                        continue
+                    name = str(s.get("name") or "")
+                    ag_id = str(s.get("agent_id") or "")
+                    if (
+                        "Prometheus" in name
+                        or "告警" in name
+                        or ag_id.endswith("auto_ops_agent")
+                    ):
+                        candidates.append(s)
+                candidates.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+                reconstructed = []
+                for s in candidates[:BACKFILL_LIMIT]:
+                    sid = s.get("id")
+                    if not sid:
+                        continue
+                    try:
+                        t_resp = _kagent_get_json(f"/sessions/{urllib.parse.quote(str(sid))}/tasks", timeout=8)
+                        tasks = t_resp.get("data") if isinstance(t_resp, dict) else t_resp
+                    except Exception:
+                        continue
+                    if not isinstance(tasks, list) or not tasks:
+                        continue
+                    first_user_text = ""
+                    latest_state = "done"
+                    for t in tasks:
+                        if not isinstance(t, dict):
+                            continue
+                        st = (t.get("status") or {}).get("state")
+                        if st:
+                            latest_state = st
+                        if not first_user_text:
+                            for msg in (t.get("history") or []):
+                                if isinstance(msg, dict) and msg.get("role") == "user":
+                                    for part in (msg.get("parts") or []):
+                                        if isinstance(part, dict) and part.get("kind") == "text" and part.get("text"):
+                                            first_user_text = str(part.get("text"))
+                                            break
+                                if first_user_text:
+                                    break
+                    fields = _extract_prompt_fields(first_user_text)
+                    if not fields:
+                        continue
+                    reconstructed.append({
+                        "id": "kagent-" + str(sid),
+                        "timestamp": _parse_iso_unix(s.get("created_at") or s.get("updated_at")),
+                        "alertname": fields["alertname"],
+                        "severity": fields["severity"],
+                        "namespace": fields["namespace"],
+                        "pod": fields["pod"],
+                        "summary": fields["summary"],
+                        "description": fields["description"],
+                        "agent": agent_name,
+                        "state": latest_state,
+                        "session_id": str(sid),
+                    })
+
+                if not reconstructed:
+                    return
+
+                with history_lock:
+                    by_sid = {}
+                    without_sid = []
+                    for rec in alert_history:
+                        sid = rec.get("session_id")
+                        if sid:
+                            by_sid[sid] = rec
+                        else:
+                            without_sid.append(rec)
+                    for rec in reconstructed:
+                        sid = rec["session_id"]
+                        if sid in by_sid:
+                            by_sid[sid]["state"] = rec["state"]
+                        else:
+                            by_sid[sid] = rec
+                    merged = list(by_sid.values()) + without_sid
+                    merged.sort(key=lambda r: int(r.get("timestamp") or 0))
+                    alert_history.clear()
+                    for item in merged[-100:]:
+                        alert_history.append(item)
+                    _save_history_locked()
+                print(f"[DISPATCHER] backfilled {len(reconstructed)} alert records from kagent", flush=True)
+            except Exception as e:
+                print("[DISPATCHER] backfill from kagent warn: " + str(e), flush=True)
+        finally:
+            backfill_lock.release()
+
+    def _startup_backfill_worker():
+        _load_history_from_disk()
+        for delay in (0, 5, 15):
+            if delay:
+                time.sleep(delay)
+            backfill_from_kagent(force=True)
+            with history_lock:
+                if len(alert_history) > 0:
+                    return
 
     def should_dispatch(fp):
         now = time.time()
@@ -151,7 +349,7 @@ data:
         req = urllib.request.Request(
             KAGENT_A2A_URL,
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "X-User-Id": "admin@kagent.dev"},
+            headers={"Content-Type": "application/json", "X-User-Id": KAGENT_USER_ID},
             method="POST",
         )
         try:
@@ -167,13 +365,16 @@ data:
                         if ctx_id:
                             record["session_id"] = ctx_id
                         record["state"] = state or "done"
+                        _save_history_locked()
                 except Exception:
                     with history_lock:
                         record["state"] = "done"
+                        _save_history_locked()
         except Exception as e:
             print("[DISPATCHER] kagent call ended/exc: " + str(e), flush=True)
             with history_lock:
                 record["state"] = "error"
+                _save_history_locked()
 
     class Handler(BaseHTTPRequestHandler):
         def _send_bytes(self, status, body, content_type, head_only=False):
@@ -254,6 +455,7 @@ data:
                 }
                 with history_lock:
                     alert_history.append(record)
+                    _save_history_locked()
                 prompt = (
                     "收到 Prometheus 告警，请立即自动取证与根因分析，输出精简结论，需要修改集群时发起人工审批：\n"
                     "- 告警: " + alert_label + "\n"
@@ -277,6 +479,12 @@ data:
         def _handle_get_or_head(self, head_only=False):
             path = self.path.split("?")[0].rstrip("/") or "/"
             if path == "/alerts":
+                with history_lock:
+                    empty = len(alert_history) == 0
+                if empty:
+                    backfill_from_kagent(force=False)
+                elif (time.time() - last_backfill_at) >= 30:
+                    threading.Thread(target=backfill_from_kagent, args=(False,), daemon=True).start()
                 with history_lock:
                     items = list(reversed(alert_history))
                 body = json.dumps({"alerts": items, "cooldown_seconds": COOLDOWN_SECONDS}, ensure_ascii=False).encode("utf-8")
@@ -302,6 +510,7 @@ data:
             pass
 
     if __name__ == "__main__":
+        threading.Thread(target=_startup_backfill_worker, daemon=True).start()
         print("[DISPATCHER] Listening on :8000", flush=True)
         ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
 ---

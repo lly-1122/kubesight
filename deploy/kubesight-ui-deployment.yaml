@@ -1,5 +1,5 @@
 # Standard container-image Deployment for KubeSight UI (recommended for multi-node / production clusters)
-# 1. Build & push image: docker build -t <your-registry>/kubesight-ui:v1.0 . && docker push <your-registry>/kubesight-ui:v1.0
+# 1. Build & push image: docker build -t <your-registry>/kubesight-ui:v1.1 . && docker push <your-registry>/kubesight-ui:v1.1
 # 2. Replace `image` below and apply: kubectl apply -f deploy/kubesight-ui-deployment.yaml
 apiVersion: apps/v1
 kind: Deployment
@@ -20,7 +20,7 @@ spec:
     spec:
       containers:
         - name: nginx
-          image: kubesight-ui:v1.0
+          image: kubesight-ui:v1.1
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 80

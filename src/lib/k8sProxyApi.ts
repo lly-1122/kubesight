@@ -1,3 +1,5 @@
+import { formatK8sLogError } from './logTools.ts';
+
 const K8S_PROXY_BASE = '/headlamp/clusters/main';
 
 export interface K8sObjectMeta {
@@ -98,9 +100,65 @@ export interface K8sNamespaceRow {
   raw: K8sRawResource;
 }
 
+export interface K8sStatefulSetRow {
+  uid: string;
+  name: string;
+  namespace: string;
+  desired: number;
+  ready: number;
+  current: number;
+  serviceName: string;
+  isHealthy: boolean;
+  images: string[];
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sCronJobRow {
+  uid: string;
+  name: string;
+  namespace: string;
+  schedule: string;
+  suspend: boolean;
+  activeCount: number;
+  lastScheduleTime: string;
+  images: string[];
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sPvcRow {
+  uid: string;
+  name: string;
+  namespace: string;
+  phase: string;
+  isBound: boolean;
+  capacity: string;
+  accessModes: string[];
+  storageClass: string;
+  volumeName: string;
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
+export interface K8sConfigMapRow {
+  uid: string;
+  name: string;
+  namespace: string;
+  dataCount: number;
+  keys: string[];
+  totalBytes: number;
+  createdAt: string;
+  raw: K8sRawResource;
+}
+
 export interface ClusterResourcesSnapshot {
   pods: K8sPodRow[];
   deployments: K8sDeploymentRow[];
+  statefulSets: K8sStatefulSetRow[];
+  cronJobs: K8sCronJobRow[];
+  pvcs: K8sPvcRow[];
+  configMaps: K8sConfigMapRow[];
   nodes: K8sNodeRow[];
   services: K8sServiceRow[];
   events: K8sEventRow[];
@@ -113,16 +171,31 @@ export interface ClusterResourcesSnapshot {
 export type ClusterResourceTab =
   | 'pods'
   | 'deployments'
+  | 'statefulsets'
+  | 'cronjobs'
+  | 'pvcs'
+  | 'configmaps'
   | 'nodes'
   | 'network'
   | 'events'
   | 'namespaces';
 
+export type InspectedResourceKind =
+  | 'Pod'
+  | 'Deployment'
+  | 'StatefulSet'
+  | 'CronJob'
+  | 'PersistentVolumeClaim'
+  | 'ConfigMap'
+  | 'Node'
+  | 'Service'
+  | 'Ingress';
+
 export interface ClusterDeepLinkTarget {
   tab: ClusterResourceTab;
   namespace?: string;
   inspect?: {
-    kind: 'Pod' | 'Deployment' | 'Node' | 'Service' | 'Ingress';
+    kind: InspectedResourceKind;
     namespace?: string;
     name: string;
   };
@@ -368,6 +441,124 @@ export function parseEventRow(raw: K8sRawResource): K8sEventRow {
   };
 }
 
+export function parseStatefulSetRow(raw: K8sRawResource): K8sStatefulSetRow {
+  const spec = (raw.spec || {}) as {
+    replicas?: number;
+    serviceName?: string;
+    template?: { spec?: { containers?: Array<{ image?: string }> } };
+  };
+  const status = (raw.status || {}) as {
+    readyReplicas?: number;
+    currentReplicas?: number;
+  };
+  const desired = spec.replicas ?? 1;
+  const ready = status.readyReplicas ?? 0;
+  const current = status.currentReplicas ?? 0;
+  const containers = spec.template?.spec?.containers || [];
+
+  return {
+    uid: raw.metadata.uid || `sts-${raw.metadata.namespace}/${raw.metadata.name}`,
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    desired,
+    ready,
+    current,
+    serviceName: spec.serviceName || '-',
+    isHealthy: ready >= desired,
+    images: containers.map((c) => c.image || '').filter(Boolean),
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parseCronJobRow(raw: K8sRawResource): K8sCronJobRow {
+  const spec = (raw.spec || {}) as {
+    schedule?: string;
+    suspend?: boolean;
+    jobTemplate?: {
+      spec?: { template?: { spec?: { containers?: Array<{ image?: string }> } } };
+    };
+  };
+  const status = (raw.status || {}) as {
+    active?: unknown[];
+    lastScheduleTime?: string;
+  };
+  const containers = spec.jobTemplate?.spec?.template?.spec?.containers || [];
+
+  return {
+    uid: raw.metadata.uid || `cj-${raw.metadata.namespace}/${raw.metadata.name}`,
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    schedule: spec.schedule || '-',
+    suspend: Boolean(spec.suspend),
+    activeCount: Array.isArray(status.active) ? status.active.length : 0,
+    lastScheduleTime: status.lastScheduleTime || '',
+    images: containers.map((c) => c.image || '').filter(Boolean),
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parsePvcRow(raw: K8sRawResource): K8sPvcRow {
+  const spec = (raw.spec || {}) as {
+    storageClassName?: string;
+    volumeName?: string;
+    accessModes?: string[];
+    resources?: { requests?: { storage?: string } };
+  };
+  const status = (raw.status || {}) as {
+    phase?: string;
+    capacity?: { storage?: string };
+    accessModes?: string[];
+  };
+  const phase = status.phase || 'Pending';
+  const capacity = status.capacity?.storage || spec.resources?.requests?.storage || '-';
+  const accessModes =
+    (Array.isArray(status.accessModes) && status.accessModes.length > 0
+      ? status.accessModes
+      : spec.accessModes) || [];
+
+  return {
+    uid: raw.metadata.uid || `pvc-${raw.metadata.namespace}/${raw.metadata.name}`,
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    phase,
+    isBound: phase === 'Bound',
+    capacity,
+    accessModes,
+    storageClass: spec.storageClassName || '-',
+    volumeName: spec.volumeName || '-',
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
+export function parseConfigMapRow(raw: K8sRawResource): K8sConfigMapRow {
+  const data = (raw.data && typeof raw.data === 'object' ? raw.data : {}) as Record<string, string>;
+  const binaryData = (
+    raw.binaryData && typeof raw.binaryData === 'object' ? raw.binaryData : {}
+  ) as Record<string, string>;
+  const keys = [...Object.keys(data), ...Object.keys(binaryData)];
+  let totalBytes = 0;
+  for (const v of Object.values(data)) {
+    if (typeof v === 'string') totalBytes += v.length;
+  }
+  for (const v of Object.values(binaryData)) {
+    if (typeof v === 'string') totalBytes += Math.floor((v.length * 3) / 4);
+  }
+
+  return {
+    uid: raw.metadata.uid || `cm-${raw.metadata.namespace}/${raw.metadata.name}`,
+    name: raw.metadata.name,
+    namespace: raw.metadata.namespace || 'default',
+    dataCount: keys.length,
+    keys,
+    totalBytes,
+    createdAt: raw.metadata.creationTimestamp || '',
+    raw,
+  };
+}
+
 /**
  * Parses legacy Headlamp-style deep link paths (e.g. "/c/main/pods/biz-test/demo-biz-xxx",
  * "/c/main/pods?namespaces=kagent", "/c/main/deployments/biz-test/demo-biz", "/c/main/nodes")
@@ -412,6 +603,46 @@ export function parseClusterDeepLink(path?: string): ClusterDeepLinkTarget {
       };
     }
     return { tab: 'deployments', namespace: nsQuery };
+  }
+  if (head === 'statefulsets') {
+    if (segs.length >= 3) {
+      return {
+        tab: 'statefulsets',
+        namespace: segs[1],
+        inspect: { kind: 'StatefulSet', namespace: segs[1], name: segs[2] },
+      };
+    }
+    return { tab: 'statefulsets', namespace: nsQuery };
+  }
+  if (head === 'cronjobs') {
+    if (segs.length >= 3) {
+      return {
+        tab: 'cronjobs',
+        namespace: segs[1],
+        inspect: { kind: 'CronJob', namespace: segs[1], name: segs[2] },
+      };
+    }
+    return { tab: 'cronjobs', namespace: nsQuery };
+  }
+  if (head === 'persistentvolumeclaims' || head === 'pvcs') {
+    if (segs.length >= 3) {
+      return {
+        tab: 'pvcs',
+        namespace: segs[1],
+        inspect: { kind: 'PersistentVolumeClaim', namespace: segs[1], name: segs[2] },
+      };
+    }
+    return { tab: 'pvcs', namespace: nsQuery };
+  }
+  if (head === 'configmaps') {
+    if (segs.length >= 3) {
+      return {
+        tab: 'configmaps',
+        namespace: segs[1],
+        inspect: { kind: 'ConfigMap', namespace: segs[1], name: segs[2] },
+      };
+    }
+    return { tab: 'configmaps', namespace: nsQuery };
   }
   if (head === 'pods') {
     if (segs.length >= 3) {
@@ -465,22 +696,41 @@ async function fetchK8sList(apiPath: string): Promise<K8sRawResource[]> {
 }
 
 export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot> {
-  const [podsRes, deploysRes, nodesRes, svcsRes, ingsRes, eventsRes, nsRes] =
-    await Promise.allSettled([
-      fetchK8sList('/api/v1/pods'),
-      fetchK8sList('/apis/apps/v1/deployments'),
-      fetchK8sList('/api/v1/nodes'),
-      fetchK8sList('/api/v1/services'),
-      fetchK8sList('/apis/networking.k8s.io/v1/ingresses'),
-      fetchK8sList('/api/v1/events'),
-      fetchK8sList('/api/v1/namespaces'),
-    ]);
+  const [
+    podsRes,
+    deploysRes,
+    stsRes,
+    cjRes,
+    pvcRes,
+    cmRes,
+    nodesRes,
+    svcsRes,
+    ingsRes,
+    eventsRes,
+    nsRes,
+  ] = await Promise.allSettled([
+    fetchK8sList('/api/v1/pods'),
+    fetchK8sList('/apis/apps/v1/deployments'),
+    fetchK8sList('/apis/apps/v1/statefulsets'),
+    fetchK8sList('/apis/batch/v1/cronjobs'),
+    fetchK8sList('/api/v1/persistentvolumeclaims'),
+    fetchK8sList('/api/v1/configmaps'),
+    fetchK8sList('/api/v1/nodes'),
+    fetchK8sList('/api/v1/services'),
+    fetchK8sList('/apis/networking.k8s.io/v1/ingresses'),
+    fetchK8sList('/api/v1/events'),
+    fetchK8sList('/api/v1/namespaces'),
+  ]);
 
   const anyOk = [podsRes, deploysRes, nodesRes, nsRes].some((r) => r.status === 'fulfilled');
   if (!anyOk) {
     return {
       pods: [],
       deployments: [],
+      statefulSets: [],
+      cronJobs: [],
+      pvcs: [],
+      configMaps: [],
       nodes: [],
       services: [],
       events: [],
@@ -503,6 +753,36 @@ export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot>
     .map(parseDeploymentRow)
     .sort((a, b) => {
       if (a.isHealthy !== b.isHealthy) return a.isHealthy ? 1 : -1;
+      if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
+      return a.name.localeCompare(b.name);
+    });
+
+  const statefulSets = (stsRes.status === 'fulfilled' ? stsRes.value : [])
+    .map(parseStatefulSetRow)
+    .sort((a, b) => {
+      if (a.isHealthy !== b.isHealthy) return a.isHealthy ? 1 : -1;
+      if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
+      return a.name.localeCompare(b.name);
+    });
+
+  const cronJobs = (cjRes.status === 'fulfilled' ? cjRes.value : [])
+    .map(parseCronJobRow)
+    .sort((a, b) => {
+      if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
+      return a.name.localeCompare(b.name);
+    });
+
+  const pvcs = (pvcRes.status === 'fulfilled' ? pvcRes.value : [])
+    .map(parsePvcRow)
+    .sort((a, b) => {
+      if (a.isBound !== b.isBound) return a.isBound ? 1 : -1;
+      if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
+      return a.name.localeCompare(b.name);
+    });
+
+  const configMaps = (cmRes.status === 'fulfilled' ? cmRes.value : [])
+    .map(parseConfigMapRow)
+    .sort((a, b) => {
       if (a.namespace !== b.namespace) return a.namespace.localeCompare(b.namespace);
       return a.name.localeCompare(b.name);
     });
@@ -539,6 +819,10 @@ export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot>
   return {
     pods,
     deployments,
+    statefulSets,
+    cronJobs,
+    pvcs,
+    configMaps,
     nodes,
     services,
     events,
@@ -548,19 +832,53 @@ export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot>
   };
 }
 
+export async function fetchK8sSingleResource(
+  apiPath: string,
+  signal?: AbortSignal,
+): Promise<{ resource: K8sRawResource | null; notFound: boolean; error?: string }> {
+  try {
+    const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, { cache: 'no-store', signal });
+    if (res.status === 404) {
+      return { resource: null, notFound: true };
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      return {
+        resource: null,
+        notFound: false,
+        error: text ? `HTTP ${res.status}` : `无法读取线上资源 (HTTP ${res.status})`,
+      };
+    }
+    const json = (await res.json()) as K8sRawResource;
+    return { resource: json, notFound: false };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { resource: null, notFound: false, error: 'aborted' };
+    }
+    return {
+      resource: null,
+      notFound: false,
+      error: err instanceof Error ? err.message : '拉取线上状态失败',
+    };
+  }
+}
+
 export async function fetchPodLogs(
   namespace: string,
   podName: string,
   container?: string,
   tailLines = 200,
+  previous = false,
+  signal?: AbortSignal,
 ): Promise<string> {
   const params = new URLSearchParams({ tailLines: String(tailLines) });
   if (container) params.set('container', container);
+  if (previous) params.set('previous', 'true');
   const url = `${K8S_PROXY_BASE}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/log?${params.toString()}`;
-  const res = await fetch(url, { cache: 'no-store' });
+  const res = await fetch(url, { cache: 'no-store', signal });
   const text = await res.text().catch(() => '');
   if (!res.ok) {
-    throw new Error(text || `拉取容器日志失败 (HTTP ${res.status})`);
+    throw new Error(formatK8sLogError(text, res.status, previous));
   }
-  return text || '（当前容器暂无日志输出）';
+  return text;
 }

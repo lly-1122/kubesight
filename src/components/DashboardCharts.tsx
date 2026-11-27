@@ -443,13 +443,13 @@ export function InteractiveTrendChart({
       )}
 
       {/* Header & Interactive Click-to-Filter Legend */}
-      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-[13px] font-semibold text-ink">{title}</h3>
-          {subtitle && <p className="text-[11px] text-muted">{subtitle}</p>}
+      <div className="mb-2.5 flex flex-wrap items-start justify-between gap-2 sm:flex-nowrap sm:items-center">
+        <div className="min-w-0">
+          <h3 className="truncate text-[13.5px] font-semibold text-ink">{title}</h3>
+          {subtitle && <p className="truncate text-[11px] text-muted">{subtitle}</p>}
         </div>
 
-        <div className="flex items-center gap-2 text-[11.5px] tabular-nums">
+        <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] tabular-nums">
           <button
             type="button"
             onClick={() => setShowA((v) => !v)}

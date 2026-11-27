@@ -27,6 +27,7 @@ import type {
   PendingApproval,
   Session,
 } from '@/types/kagent';
+import { ApprovalDiffPanel } from './ApprovalDiffPanel';
 import { MarkdownView } from './MarkdownView';
 
 export interface PendingInboxItem {
@@ -375,6 +376,8 @@ export function ApprovalsPage({
                                 );
                               })}
                             </div>
+
+                            <ApprovalDiffPanel call={c} defaultExpanded />
                           </div>
                         );
                       })}

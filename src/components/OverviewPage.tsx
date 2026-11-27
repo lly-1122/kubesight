@@ -137,7 +137,55 @@ export function OverviewPage({
           s.name.includes('告警') ||
           getSessionTitle(s).startsWith('告警')),
     )
-    .slice(0, 5);
+    .slice(0, 12);
+
+  // Merge dispatcher records with persisted kagent alert sessions so restarts never leave gaps
+  const mergedAlertHistory = (() => {
+    const seenSessionIds = new Set<string>();
+    const items: Array<{
+      key: string;
+      title: string;
+      subtitle: string;
+      timestampMs: number;
+      linkedSession?: Session;
+      isPending: boolean;
+      backfilled?: boolean;
+    }> = [];
+
+    for (const rec of telemetry.dispatchedAlerts) {
+      if (rec.session_id) seenSessionIds.add(rec.session_id);
+      const linkedSession = rec.session_id
+        ? sessions.find((s) => s.id === rec.session_id)
+        : undefined;
+      const isPending = rec.session_id ? pendingSessionIds.has(rec.session_id) : false;
+      const tsMs = rec.timestamp > 1e12 ? rec.timestamp : rec.timestamp * 1000;
+      items.push({
+        key: rec.id,
+        title: rec.alertname,
+        subtitle: `${rec.namespace ? `${rec.namespace}/${rec.pod || '*'} · ` : ''}${formatRelativeTime(rec.timestamp)}`,
+        timestampMs: tsMs,
+        linkedSession,
+        isPending,
+      });
+    }
+
+    for (const sess of recentAlertSessions) {
+      if (seenSessionIds.has(sess.id)) continue;
+      seenSessionIds.add(sess.id);
+      const isPending = pendingSessionIds.has(sess.id);
+      items.push({
+        key: `sess-${sess.id}`,
+        title: getSessionTitle(sess),
+        subtitle: `${formatRelativeTime(sess.updated_at)}${isPending ? ' · 待人工审批' : ' · 历史回填'}`,
+        timestampMs: Date.parse(sess.updated_at) || 0,
+        linkedSession: sess,
+        isPending,
+        backfilled: true,
+      });
+    }
+
+    return items.sort((a, b) => b.timestampMs - a.timestampMs).slice(0, 8);
+  })();
 
   const handleDiagnosePromAlert = (alert: PromAlert) => {
     const labels = alert.labels || {};
@@ -551,7 +599,7 @@ export function OverviewPage({
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <InteractiveTrendChart
             title={`CPU 与内存趋势 (${timeWindow >= 60 ? `${timeWindow / 60}h` : `${timeWindow}m`})`}
-            subtitle="悬停曲线联动读数 · 点击右上角图例可开关曲线"
+            subtitle="悬停看数值 · 点图例开关"
             fixedMaxY={100}
             refreshing={refreshing}
             formatValue={(v) => `${v.toFixed(1)}%`}
@@ -571,7 +619,7 @@ export function OverviewPage({
 
           <InteractiveTrendChart
             title={`节点网络吞吐速率 (${timeWindow >= 60 ? `${timeWindow / 60}h` : `${timeWindow}m`})`}
-            subtitle="物理网卡入站与出站实时流量 · 点击右上角图例可开关曲线"
+            subtitle="网卡实时流量 · 点图例开关"
             refreshing={refreshing}
             formatValue={formatRateFromKB}
             seriesA={{
@@ -596,10 +644,10 @@ export function OverviewPage({
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Flame className="h-3.5 w-3.5 text-warn" />
-                <h2 className="text-[13px] font-semibold text-ink">Pod 资源消耗热点排行</h2>
+                <h2 className="text-[13.5px] font-semibold text-ink">Pod 资源消耗热点排行</h2>
               </div>
               <span className="text-[11px] text-muted">
-                点击行可定位资源详情，悬停图标可拉起 AI 诊断
+                点击查详情 · 悬停可 AI 诊断
               </span>
             </div>
 
@@ -664,7 +712,7 @@ export function OverviewPage({
                     }`}
                   >
                     <Activity className="h-3 w-3" />
-                    <span>自动排障记录</span>
+                    <span>排障记录</span>
                   </button>
                 </div>
 
@@ -674,9 +722,9 @@ export function OverviewPage({
                   <button
                     type="button"
                     onClick={() => setShowSystemNoise((v) => !v)}
-                    className="ks-tap rounded border border-line-subtle bg-well px-2 py-0.5 text-[10.5px] text-muted hover:text-ink"
+                    className="ks-tap rounded border border-line-subtle bg-well px-2 py-0.5 text-[11px] font-medium text-muted hover:text-ink"
                   >
-                    {showSystemNoise ? '隐藏探针噪音' : `显示系统噪音 (${hiddenNoiseCount})`}
+                    {showSystemNoise ? '隐藏噪音' : `系统噪音 (${hiddenNoiseCount})`}
                   </button>
                 ) : null}
               </div>
@@ -751,76 +799,37 @@ export function OverviewPage({
                     })}
                   </div>
                 )
-              ) : telemetry.dispatchedAlerts.length > 0 ? (
+              ) : mergedAlertHistory.length > 0 ? (
                 <div className="max-h-[210px] space-y-2 overflow-y-auto pr-0.5">
-                  {telemetry.dispatchedAlerts.slice(0, 5).map((item) => {
-                    const linkedSession = item.session_id
-                      ? sessions.find((s) => s.id === item.session_id)
-                      : undefined;
-                    const isPending = item.session_id
-                      ? pendingSessionIds.has(item.session_id)
-                      : false;
-                    return (
-                      <div
-                        key={item.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-well/60 p-2.5 transition-colors hover:border-line"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-mono text-[12px] font-medium text-ink">
-                              {item.alertname}
-                            </span>
-                            {isPending && (
-                              <span className="rounded bg-warn-soft px-1.5 py-px text-[10px] text-warn-ink">
-                                待审批
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 truncate text-[11px] text-muted">
-                            {item.namespace ? `${item.namespace}/${item.pod || '*'} · ` : ''}
-                            {formatRelativeTime(item.timestamp)}
-                          </p>
-                        </div>
-                        {linkedSession && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenSession(linkedSession)}
-                            className="ks-tap shrink-0 rounded-md border border-line bg-surface px-2 py-1 text-[11px] text-ink hover:border-line-strong"
-                          >
-                            {isPending ? '去审批' : '查看'}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : recentAlertSessions.length > 0 ? (
-                <div className="max-h-[210px] space-y-1.5 overflow-y-auto pr-0.5">
-                  {recentAlertSessions.map((sess) => {
-                    const isPending = pendingSessionIds.has(sess.id);
-                    return (
-                      <button
-                        key={sess.id}
-                        type="button"
-                        onClick={() => onOpenSession(sess)}
-                        className="ks-tap flex w-full items-center justify-between gap-2 rounded-lg border border-line-subtle bg-well/60 px-2.5 py-2 text-left transition-colors hover:border-line hover:bg-surface"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            {isPending && <span className="h-1.5 w-1.5 rounded-full bg-warn" />}
-                            <span className="truncate text-[12px] font-medium text-ink">
-                              {getSessionTitle(sess)}
-                            </span>
-                          </div>
-                          <span className="text-[10.5px] text-muted">
-                            {formatRelativeTime(sess.updated_at)}
-                            {isPending ? ' · 待人工审批' : ''}
+                  {mergedAlertHistory.map((item) => (
+                    <div
+                      key={item.key}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-well/60 p-2.5 transition-colors hover:border-line"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-mono text-[12px] font-medium text-ink">
+                            {item.title}
                           </span>
+                          {item.isPending && (
+                            <span className="rounded bg-warn-soft px-1.5 py-px text-[10px] text-warn-ink">
+                              待审批
+                            </span>
+                          )}
                         </div>
-                        <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted" />
-                      </button>
-                    );
-                  })}
+                        <p className="mt-0.5 truncate text-[11px] text-muted">{item.subtitle}</p>
+                      </div>
+                      {item.linkedSession && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenSession(item.linkedSession!)}
+                          className="ks-tap shrink-0 rounded-md border border-line bg-surface px-2 py-1 text-[11px] text-ink hover:border-line-strong"
+                        >
+                          {item.isPending ? '去审批' : '查看'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               ) : (
                 <div className="rounded-lg border border-line-subtle bg-well px-3 py-3.5 text-[12px] text-muted">

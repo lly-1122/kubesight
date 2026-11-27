@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KubeSight v1.0 一键快速部署脚本 (K3s / Kubernetes)
+# KubeSight v1.1 一键快速部署脚本 (K3s / Kubernetes)
 # 集成组件：Prometheus + Alertmanager + kagent + Headlamp + alert-dispatcher + KubeSight UI
 # 用法示例：
 #   LLM_API_KEY="sk-xxx" LLM_BASE_URL="https://api.deepseek.com/v1" LLM_MODEL="deepseek-chat" \
@@ -26,6 +26,7 @@ kubectl get nodes
 kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
 kubectl create namespace kagent --dry-run=client -o yaml | kubectl apply -f -
 kubectl create namespace headlamp --dry-run=client -o yaml | kubectl apply -f -
+kubectl create namespace biz-test --dry-run=client -o yaml | kubectl apply -f -
 
 echo "==> [2/7] 检查并安装基础 Helm 依赖 (Prometheus / kagent / Headlamp)..."
 if command -v helm >/dev/null 2>&1; then
@@ -79,8 +80,28 @@ spec:
     baseUrl: ${LLM_BASE_URL}
     apiFormat: chatCompletions
 EOF
+elif ! kubectl get modelconfig default-model-config -n kagent >/dev/null 2>&1; then
+  echo " -> 未传入 LLM_API_KEY，创建占位 ModelConfig 以确保智能体 Pod 正常就绪；部署后请在左下角「模型与 API Key」填入真实 Key。"
+  kubectl create secret generic kubesight-llm-secret -n kagent \
+    --from-literal=OPENAI_API_KEY="sk-placeholder-configure-in-kubesight-ui" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  cat <<EOF | kubectl apply -f -
+apiVersion: kagent.dev/v1alpha2
+kind: ModelConfig
+metadata:
+  name: default-model-config
+  namespace: kagent
+spec:
+  provider: ${LLM_PROVIDER}
+  model: ${LLM_MODEL}
+  apiKeySecret: kubesight-llm-secret
+  apiKeySecretKey: OPENAI_API_KEY
+  openAI:
+    baseUrl: ${LLM_BASE_URL}
+    apiFormat: chatCompletions
+EOF
 else
-  echo " -> 未传入 LLM_API_KEY，跳过预设；部署完成后请在页面左下角「模型与 API Key」中配置。"
+  echo " -> 未传入 LLM_API_KEY，保留集群已有 default-model-config 配置。"
 fi
 
 echo "==> [4/7] 部署故障演练沙盒与业务告警规则..."
@@ -176,7 +197,7 @@ kubectl rollout status deploy/alert-dispatcher -n kagent --timeout=90s
 
 echo ""
 echo "=================================================================="
-echo " KubeSight v1.0 部署完成！"
+echo " KubeSight v1.1 部署完成！"
 echo " 访问地址:        http://${NODE_IP:-<node-ip>}/"
 echo " 原生集群资源台:  http://${NODE_IP:-<node-ip>}/#/cluster"
 echo " 审批中心:        http://${NODE_IP:-<node-ip>}/#/approvals"

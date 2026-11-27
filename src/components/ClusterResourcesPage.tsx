@@ -3,58 +3,90 @@ import {
   Bell,
   Box,
   Boxes,
+  CalendarClock,
   Check,
   CheckCircle2,
   Code2,
   Copy,
+  Database,
   ExternalLink,
+  FileCode2,
   FileText,
   FolderKanban,
   Globe,
+  HardDrive,
   Layers,
   Loader2,
+  Minus,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { copyToClipboard } from '@/lib/clipboard';
 import {
   fetchClusterResources,
-  fetchPodLogs,
   formatK8sAge,
   parseClusterDeepLink,
   stripManagedFields,
   type ClusterResourceTab,
   type ClusterResourcesSnapshot,
+  type InspectedResourceKind,
+  type K8sConfigMapRow,
+  type K8sCronJobRow,
   type K8sDeploymentRow,
   type K8sEventRow,
   type K8sNodeRow,
   type K8sPodRow,
+  type K8sPvcRow,
   type K8sRawResource,
   type K8sServiceRow,
+  type K8sStatefulSetRow,
 } from '@/lib/k8sProxyApi';
+import {
+  buildDeletePodPrompt,
+  buildRestartWorkloadPrompt,
+  buildScaleWorkloadPrompt,
+} from '@/lib/safeActionPrompts';
+import { toYaml } from '@/lib/yamlSerializer';
+import { CodeHighlightView } from './CodeHighlightView';
+import { PodLogsDrawerTab } from './PodLogsDrawerTab';
+import { WorkloadMetricsCard } from './WorkloadMetricsCard';
 
 interface InspectedResource {
-  kind: 'Pod' | 'Deployment' | 'Node' | 'Service' | 'Ingress';
+  kind: InspectedResourceKind;
   name: string;
   namespace?: string;
   raw: K8sRawResource;
   podRow?: K8sPodRow;
+  deploymentRow?: K8sDeploymentRow;
+  statefulSetRow?: K8sStatefulSetRow;
+  cronJobRow?: K8sCronJobRow;
+  pvcRow?: K8sPvcRow;
+  configMapRow?: K8sConfigMapRow;
 }
 
 interface ClusterResourcesPageProps {
   deepLinkPath?: string;
   deepLinkNonce?: number;
-  onDiagnoseResource: (prompt: string, title: string) => void;
+  onDiagnoseResource: (prompt: string, title: string, agentName?: string) => void;
 }
 
 const EMPTY_SNAPSHOT: ClusterResourcesSnapshot = {
   pods: [],
   deployments: [],
+  statefulSets: [],
+  cronJobs: [],
+  pvcs: [],
+  configMaps: [],
   nodes: [],
   services: [],
   events: [],
@@ -66,6 +98,12 @@ const EMPTY_SNAPSHOT: ClusterResourcesSnapshot = {
 function shortImage(img: string): string {
   const parts = img.split('/');
   return parts[parts.length - 1] || img;
+}
+
+function formatBytesSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
 }
 
 export function ClusterResourcesPage({
@@ -84,23 +122,34 @@ export function ClusterResourcesPage({
 
   const [inspected, setInspected] = useState<InspectedResource | null>(null);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'logs' | 'spec'>('overview');
-  const [selectedContainer, setSelectedContainer] = useState('');
-  const [tailLines, setTailLines] = useState(200);
-  const [logsText, setLogsText] = useState('');
-  const [logsLoading, setLogsLoading] = useState(false);
-  const [logsError, setLogsError] = useState<string | null>(null);
+  const [specFormat, setSpecFormat] = useState<'yaml' | 'json'>('yaml');
   const [copiedSpec, setCopiedSpec] = useState(false);
-  const [copiedLogs, setCopiedLogs] = useState(false);
+  const [copiedCmKey, setCopiedCmKey] = useState<string | null>(null);
+  const [scaleDraft, setScaleDraft] = useState<number>(1);
+  const [showScaleBox, setShowScaleBox] = useState(false);
 
   const appliedTabNonceRef = useRef(0);
   const appliedInspectNonceRef = useRef(0);
+
+  const openInspector = useCallback(
+    (item: InspectedResource, initialTab: 'overview' | 'logs' | 'spec' = 'overview') => {
+      setInspected(item);
+      setDrawerTab(initialTab);
+      setShowScaleBox(false);
+      if (item.deploymentRow) {
+        setScaleDraft(item.deploymentRow.desired);
+      } else if (item.statefulSetRow) {
+        setScaleDraft(item.statefulSetRow.desired);
+      }
+    },
+    [],
+  );
 
   const applyDeepLink = useCallback(
     (path: string | undefined, nonce: number, snap: ClusterResourcesSnapshot) => {
       if (!path || nonce === 0) return;
       const target = parseClusterDeepLink(path);
 
-      // Apply tab & namespace filter strictly ONCE per deep-link nonce so 15s polling never resets user navigation
       if (appliedTabNonceRef.current !== nonce) {
         appliedTabNonceRef.current = nonce;
         setSubTab(target.tab);
@@ -119,39 +168,100 @@ export function ClusterResourcesPage({
             (p) => p.name === ins.name && (!ins.namespace || p.namespace === ins.namespace),
           );
           if (found) {
-            setInspected({
-              kind: 'Pod',
-              name: found.name,
-              namespace: found.namespace,
-              raw: found.raw,
-              podRow: found,
-            });
-            setSelectedContainer(found.containers[0] || '');
-            setDrawerTab('overview');
+            openInspector(
+              { kind: 'Pod', name: found.name, namespace: found.namespace, raw: found.raw, podRow: found },
+              'overview',
+            );
           }
         } else if (ins.kind === 'Deployment') {
           const found = snap.deployments.find(
             (d) => d.name === ins.name && (!ins.namespace || d.namespace === ins.namespace),
           );
           if (found) {
-            setInspected({
-              kind: 'Deployment',
-              name: found.name,
-              namespace: found.namespace,
-              raw: found.raw,
-            });
-            setDrawerTab('overview');
+            openInspector(
+              {
+                kind: 'Deployment',
+                name: found.name,
+                namespace: found.namespace,
+                raw: found.raw,
+                deploymentRow: found,
+              },
+              'overview',
+            );
+          }
+        } else if (ins.kind === 'StatefulSet') {
+          const found = snap.statefulSets.find(
+            (s) => s.name === ins.name && (!ins.namespace || s.namespace === ins.namespace),
+          );
+          if (found) {
+            openInspector(
+              {
+                kind: 'StatefulSet',
+                name: found.name,
+                namespace: found.namespace,
+                raw: found.raw,
+                statefulSetRow: found,
+              },
+              'overview',
+            );
+          }
+        } else if (ins.kind === 'CronJob') {
+          const found = snap.cronJobs.find(
+            (c) => c.name === ins.name && (!ins.namespace || c.namespace === ins.namespace),
+          );
+          if (found) {
+            openInspector(
+              {
+                kind: 'CronJob',
+                name: found.name,
+                namespace: found.namespace,
+                raw: found.raw,
+                cronJobRow: found,
+              },
+              'overview',
+            );
+          }
+        } else if (ins.kind === 'PersistentVolumeClaim') {
+          const found = snap.pvcs.find(
+            (p) => p.name === ins.name && (!ins.namespace || p.namespace === ins.namespace),
+          );
+          if (found) {
+            openInspector(
+              {
+                kind: 'PersistentVolumeClaim',
+                name: found.name,
+                namespace: found.namespace,
+                raw: found.raw,
+                pvcRow: found,
+              },
+              'overview',
+            );
+          }
+        } else if (ins.kind === 'ConfigMap') {
+          const found = snap.configMaps.find(
+            (c) => c.name === ins.name && (!ins.namespace || c.namespace === ins.namespace),
+          );
+          if (found) {
+            openInspector(
+              {
+                kind: 'ConfigMap',
+                name: found.name,
+                namespace: found.namespace,
+                raw: found.raw,
+                configMapRow: found,
+              },
+              'overview',
+            );
           }
         } else if (ins.kind === 'Node') {
           const found = snap.nodes.find((n) => n.name === ins.name);
           if (found) {
-            setInspected({ kind: 'Node', name: found.name, raw: found.raw });
-            setDrawerTab('overview');
+            openInspector({ kind: 'Node', name: found.name, raw: found.raw }, 'overview');
           }
         }
       }
     },
-    [],
+    [openInspector],
   );
 
   // Initial load + 15s silent background polling (zero white flash)
@@ -208,39 +318,21 @@ export function ClusterResourcesPage({
     });
   };
 
-  const loadLogsForPod = useCallback(
-    async (ns: string, name: string, container?: string, lines = 200) => {
-      setLogsLoading(true);
-      setLogsError(null);
-      try {
-        const text = await fetchPodLogs(ns, name, container, lines);
-        setLogsText(text);
-      } catch (err) {
-        setLogsError(err instanceof Error ? err.message : '日志获取失败');
-        setLogsText('');
-      } finally {
-        setLogsLoading(false);
-      }
-    },
-    [],
-  );
-
-  const openInspector = (
-    item: InspectedResource,
-    initialTab: 'overview' | 'logs' | 'spec' = 'overview',
-  ) => {
-    setInspected(item);
-    setDrawerTab(initialTab);
-    const defaultContainer = item.podRow?.containers[0] || '';
-    setSelectedContainer(defaultContainer);
-    if (initialTab === 'logs' && item.kind === 'Pod' && item.namespace) {
-      void loadLogsForPod(item.namespace, item.name, defaultContainer, tailLines);
-    }
-  };
-
   const abnormalPodsCount = useMemo(
     () => snapshot.pods.filter((p) => p.isAbnormal).length,
     [snapshot.pods],
+  );
+  const abnormalDeploysCount = useMemo(
+    () => snapshot.deployments.filter((d) => !d.isHealthy).length,
+    [snapshot.deployments],
+  );
+  const abnormalStsCount = useMemo(
+    () => snapshot.statefulSets.filter((s) => !s.isHealthy).length,
+    [snapshot.statefulSets],
+  );
+  const abnormalPvcCount = useMemo(
+    () => snapshot.pvcs.filter((p) => !p.isBound).length,
+    [snapshot.pvcs],
   );
   const warningEventsCount = useMemo(
     () => snapshot.events.filter((e) => e.type === 'Warning').length,
@@ -280,6 +372,67 @@ export function ClusterResourcesPage({
     [snapshot.deployments, namespaceFilter, onlyAbnormal, q],
   );
 
+  const filteredStatefulSets = useMemo(
+    () =>
+      snapshot.statefulSets.filter((s) => {
+        if (namespaceFilter !== 'ALL' && s.namespace !== namespaceFilter) return false;
+        if (onlyAbnormal && s.isHealthy) return false;
+        if (!q) return true;
+        return (
+          s.name.toLowerCase().includes(q) ||
+          s.namespace.toLowerCase().includes(q) ||
+          s.serviceName.toLowerCase().includes(q) ||
+          s.images.some((i) => i.toLowerCase().includes(q))
+        );
+      }),
+    [snapshot.statefulSets, namespaceFilter, onlyAbnormal, q],
+  );
+
+  const filteredCronJobs = useMemo(
+    () =>
+      snapshot.cronJobs.filter((c) => {
+        if (namespaceFilter !== 'ALL' && c.namespace !== namespaceFilter) return false;
+        if (!q) return true;
+        return (
+          c.name.toLowerCase().includes(q) ||
+          c.namespace.toLowerCase().includes(q) ||
+          c.schedule.toLowerCase().includes(q) ||
+          c.images.some((i) => i.toLowerCase().includes(q))
+        );
+      }),
+    [snapshot.cronJobs, namespaceFilter, q],
+  );
+
+  const filteredPvcs = useMemo(
+    () =>
+      snapshot.pvcs.filter((p) => {
+        if (namespaceFilter !== 'ALL' && p.namespace !== namespaceFilter) return false;
+        if (onlyAbnormal && p.isBound) return false;
+        if (!q) return true;
+        return (
+          p.name.toLowerCase().includes(q) ||
+          p.namespace.toLowerCase().includes(q) ||
+          p.storageClass.toLowerCase().includes(q) ||
+          p.phase.toLowerCase().includes(q)
+        );
+      }),
+    [snapshot.pvcs, namespaceFilter, onlyAbnormal, q],
+  );
+
+  const filteredConfigMaps = useMemo(
+    () =>
+      snapshot.configMaps.filter((c) => {
+        if (namespaceFilter !== 'ALL' && c.namespace !== namespaceFilter) return false;
+        if (!q) return true;
+        return (
+          c.name.toLowerCase().includes(q) ||
+          c.namespace.toLowerCase().includes(q) ||
+          c.keys.some((k) => k.toLowerCase().includes(q))
+        );
+      }),
+    [snapshot.configMaps, namespaceFilter, q],
+  );
+
   const filteredServices = useMemo(
     () =>
       snapshot.services.filter((s) => {
@@ -310,14 +463,69 @@ export function ClusterResourcesPage({
     [snapshot.events, namespaceFilter, onlyAbnormal, q],
   );
 
+  // Keep the open inspector drawer synced with the latest 15s background snapshot
+  const liveInspected = useMemo<InspectedResource | null>(() => {
+    if (!inspected) return null;
+    if (inspected.kind === 'Pod') {
+      const fresh = snapshot.pods.find(
+        (p) => p.name === inspected.name && p.namespace === inspected.namespace,
+      );
+      return fresh ? { ...inspected, raw: fresh.raw, podRow: fresh } : inspected;
+    }
+    if (inspected.kind === 'Deployment') {
+      const fresh = snapshot.deployments.find(
+        (d) => d.name === inspected.name && d.namespace === inspected.namespace,
+      );
+      return fresh ? { ...inspected, raw: fresh.raw, deploymentRow: fresh } : inspected;
+    }
+    if (inspected.kind === 'StatefulSet') {
+      const fresh = snapshot.statefulSets.find(
+        (s) => s.name === inspected.name && s.namespace === inspected.namespace,
+      );
+      return fresh ? { ...inspected, raw: fresh.raw, statefulSetRow: fresh } : inspected;
+    }
+    if (inspected.kind === 'CronJob') {
+      const fresh = snapshot.cronJobs.find(
+        (c) => c.name === inspected.name && c.namespace === inspected.namespace,
+      );
+      return fresh ? { ...inspected, raw: fresh.raw, cronJobRow: fresh } : inspected;
+    }
+    if (inspected.kind === 'PersistentVolumeClaim') {
+      const fresh = snapshot.pvcs.find(
+        (p) => p.name === inspected.name && p.namespace === inspected.namespace,
+      );
+      return fresh ? { ...inspected, raw: fresh.raw, pvcRow: fresh } : inspected;
+    }
+    if (inspected.kind === 'ConfigMap') {
+      const fresh = snapshot.configMaps.find(
+        (c) => c.name === inspected.name && c.namespace === inspected.namespace,
+      );
+      return fresh ? { ...inspected, raw: fresh.raw, configMapRow: fresh } : inspected;
+    }
+    if (inspected.kind === 'Node') {
+      const fresh = snapshot.nodes.find((n) => n.name === inspected.name);
+      return fresh ? { ...inspected, raw: fresh.raw } : inspected;
+    }
+    if (inspected.kind === 'Service' || inspected.kind === 'Ingress') {
+      const fresh = snapshot.services.find(
+        (s) =>
+          s.kind === inspected.kind &&
+          s.name === inspected.name &&
+          s.namespace === inspected.namespace,
+      );
+      return fresh ? { ...inspected, raw: fresh.raw } : inspected;
+    }
+    return inspected;
+  }, [inspected, snapshot]);
+
   const relatedEvents = useMemo(() => {
-    if (!inspected) return [] as K8sEventRow[];
+    if (!liveInspected) return [] as K8sEventRow[];
     return snapshot.events.filter(
       (ev) =>
-        (!inspected.namespace || ev.namespace === inspected.namespace) &&
-        ev.objectRef.toLowerCase().includes(inspected.name.toLowerCase()),
+        (!liveInspected.namespace || ev.namespace === liveInspected.namespace) &&
+        ev.objectRef.toLowerCase().includes(liveInspected.name.toLowerCase()),
     );
-  }, [inspected, snapshot.events]);
+  }, [liveInspected, snapshot.events]);
 
   const nsSummaryCounts = useMemo(() => {
     const map: Record<string, { pods: number; abnormal: number; deploys: number }> = {};
@@ -349,25 +557,146 @@ export function ClusterResourcesPage({
     onDiagnoseResource(prompt, `排查 · ${scope}`);
   };
 
+  const triggerSafeRestart = (kind: 'Deployment' | 'StatefulSet', namespace: string, name: string) => {
+    const { prompt, title } = buildRestartWorkloadPrompt(kind, namespace, name);
+    setInspected(null);
+    onDiagnoseResource(prompt, title, 'auto-ops-agent');
+  };
+
+  const triggerSafeScale = (
+    kind: 'Deployment' | 'StatefulSet',
+    namespace: string,
+    name: string,
+    currentReplicas: number,
+    targetReplicas: number,
+  ) => {
+    const { prompt, title } = buildScaleWorkloadPrompt(
+      kind,
+      namespace,
+      name,
+      currentReplicas,
+      targetReplicas,
+    );
+    setInspected(null);
+    onDiagnoseResource(prompt, title, 'auto-ops-agent');
+  };
+
+  const triggerSafeDeletePod = (namespace: string, name: string, statusHint?: string) => {
+    const { prompt, title } = buildDeletePodPrompt(namespace, name, statusHint);
+    setInspected(null);
+    onDiagnoseResource(prompt, title, 'auto-ops-agent');
+  };
+
   const tabSpecs: Array<{
     id: ClusterResourceTab;
     label: string;
+    fullTitle: string;
     icon: typeof Box;
     count: number;
     warnCount?: number;
   }> = [
-    { id: 'pods', label: 'Pods', icon: Box, count: snapshot.pods.length, warnCount: abnormalPodsCount },
-    { id: 'deployments', label: 'Deployments', icon: Layers, count: snapshot.deployments.length },
-    { id: 'nodes', label: '节点 Nodes', icon: Server, count: snapshot.nodes.length },
-    { id: 'network', label: '服务与网关', icon: Globe, count: snapshot.services.length },
-    { id: 'events', label: '集群事件', icon: Bell, count: snapshot.events.length, warnCount: warningEventsCount },
-    { id: 'namespaces', label: '命名空间', icon: FolderKanban, count: snapshot.namespaces.length },
+    {
+      id: 'pods',
+      label: 'Pods',
+      fullTitle: 'Pods 容器组',
+      icon: Box,
+      count: snapshot.pods.length,
+      warnCount: abnormalPodsCount,
+    },
+    {
+      id: 'deployments',
+      label: 'Deploy',
+      fullTitle: 'Deployments 无状态工作负载',
+      icon: Layers,
+      count: snapshot.deployments.length,
+      warnCount: abnormalDeploysCount,
+    },
+    {
+      id: 'statefulsets',
+      label: 'Stateful',
+      fullTitle: 'StatefulSets 有状态工作负载',
+      icon: Database,
+      count: snapshot.statefulSets.length,
+      warnCount: abnormalStsCount,
+    },
+    {
+      id: 'cronjobs',
+      label: 'CronJob',
+      fullTitle: 'CronJobs 定时任务',
+      icon: CalendarClock,
+      count: snapshot.cronJobs.length,
+    },
+    {
+      id: 'pvcs',
+      label: 'PVC',
+      fullTitle: 'PersistentVolumeClaims 存储卷声明',
+      icon: HardDrive,
+      count: snapshot.pvcs.length,
+      warnCount: abnormalPvcCount,
+    },
+    {
+      id: 'configmaps',
+      label: 'Config',
+      fullTitle: 'ConfigMaps 配置项',
+      icon: FileCode2,
+      count: snapshot.configMaps.length,
+    },
+    {
+      id: 'network',
+      label: '服务',
+      fullTitle: 'Services & Ingress 服务与网关',
+      icon: Globe,
+      count: snapshot.services.length,
+    },
+    {
+      id: 'nodes',
+      label: '节点',
+      fullTitle: 'Nodes 集群节点',
+      icon: Server,
+      count: snapshot.nodes.length,
+    },
+    {
+      id: 'events',
+      label: '事件',
+      fullTitle: 'Events 集群事件',
+      icon: Bell,
+      count: snapshot.events.length,
+      warnCount: warningEventsCount,
+    },
+    {
+      id: 'namespaces',
+      label: '命名空间',
+      fullTitle: 'Namespaces 命名空间',
+      icon: FolderKanban,
+      count: snapshot.namespaces.length,
+    },
   ];
 
-  const inspectedSpecJson = useMemo(() => {
-    if (!inspected) return '';
-    return JSON.stringify(stripManagedFields(inspected.raw), null, 2);
-  }, [inspected]);
+  const inspectedCleanedRaw = useMemo(() => {
+    if (!liveInspected) return null;
+    return stripManagedFields(liveInspected.raw);
+  }, [liveInspected]);
+
+  const inspectedSpecText = useMemo(() => {
+    if (!inspectedCleanedRaw) return '';
+    return specFormat === 'yaml'
+      ? toYaml(inspectedCleanedRaw)
+      : JSON.stringify(inspectedCleanedRaw, null, 2);
+  }, [inspectedCleanedRaw, specFormat]);
+
+  const inspectedConfigMapData = useMemo(() => {
+    if (!liveInspected || liveInspected.kind !== 'ConfigMap') return [] as Array<[string, string]>;
+    const rawData = liveInspected.raw.data;
+    if (!rawData || typeof rawData !== 'object') return [];
+    return Object.entries(rawData as Record<string, string>);
+  }, [liveInspected]);
+
+  const supportsAbnormalFilter =
+    subTab === 'pods' ||
+    subTab === 'deployments' ||
+    subTab === 'statefulsets' ||
+    subTab === 'pvcs' ||
+    subTab === 'events';
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-canvas">
@@ -379,100 +708,103 @@ export function ClusterResourcesPage({
           </div>
         )}
 
-        <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2.5">
-          {/* Resource Category Tabs */}
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line-subtle bg-well p-0.5">
-            {tabSpecs.map((t) => {
-              const Icon = t.icon;
-              const active = subTab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setSubTab(t.id)}
-                  className={`ks-tap inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                    active
-                      ? 'bg-surface text-ink shadow-2xs'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
-                  <Icon className={`h-3.5 w-3.5 ${active ? 'text-chart-1' : 'text-muted'}`} />
-                  <span>{t.label}</span>
-                  <span className="rounded bg-chip px-1 py-px font-mono text-[10px] tabular-nums text-muted">
-                    {t.count}
-                  </span>
-                  {t.warnCount !== undefined && t.warnCount > 0 && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-err" />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Right Filters & Actions */}
-          <div className="flex flex-wrap items-center gap-2">
-            {subTab !== 'nodes' && subTab !== 'namespaces' && (
-              <select
-                aria-label="筛选命名空间"
-                value={namespaceFilter}
-                onChange={(e) => setNamespaceFilter(e.target.value)}
-                className="h-8 rounded-lg border border-line bg-surface px-2.5 font-mono text-[11.5px] text-ink focus:border-line-strong focus:outline-none"
-              >
-                <option value="ALL">全部命名空间 ({snapshot.namespaces.length})</option>
-                {snapshot.namespaces.map((ns) => (
-                  <option key={ns.name} value={ns.name}>
-                    {ns.name}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="筛选名称、镜像或原因…"
-                className="h-8 w-[180px] rounded-lg border border-line bg-surface pl-8 pr-2.5 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none sm:w-[210px]"
-              />
+        <div className="mx-auto flex max-w-[1480px] flex-col gap-2">
+          <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
+            {/* Resource Category Tabs (single-row scrollable on narrower screens) */}
+            <div className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-line-subtle bg-well p-0.5">
+              {tabSpecs.map((t) => {
+                const Icon = t.icon;
+                const active = subTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    title={t.fullTitle}
+                    onClick={() => setSubTab(t.id)}
+                    className={`ks-tap inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium whitespace-nowrap transition-colors ${
+                      active
+                        ? 'bg-surface text-ink shadow-2xs'
+                        : 'text-muted hover:text-ink'
+                    }`}
+                  >
+                    <Icon className={`h-3 w-3 ${active ? 'text-chart-1' : 'text-muted'}`} />
+                    <span>{t.label}</span>
+                    <span className="rounded bg-chip px-1 py-px font-mono text-[10px] tabular-nums text-muted">
+                      {t.count}
+                    </span>
+                    {t.warnCount !== undefined && t.warnCount > 0 && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-err" />
+                    )}
+                  </button>
+                );
+              })}
             </div>
 
-            {(subTab === 'pods' || subTab === 'deployments' || subTab === 'events') && (
+            {/* Right Filters & Actions */}
+            <div className="flex flex-wrap items-center gap-2">
+              {subTab !== 'nodes' && subTab !== 'namespaces' && (
+                <select
+                  aria-label="筛选命名空间"
+                  value={namespaceFilter}
+                  onChange={(e) => setNamespaceFilter(e.target.value)}
+                  className="h-8 rounded-lg border border-line bg-surface px-2.5 font-mono text-[11.5px] text-ink focus:border-line-strong focus:outline-none"
+                >
+                  <option value="ALL">全部命名空间 ({snapshot.namespaces.length})</option>
+                  {snapshot.namespaces.map((ns) => (
+                    <option key={ns.name} value={ns.name}>
+                      {ns.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="筛选名称、镜像、键名或原因…"
+                  className="h-8 w-[180px] rounded-lg border border-line bg-surface pl-8 pr-2.5 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none sm:w-[210px]"
+                />
+              </div>
+
+              {supportsAbnormalFilter && (
+                <button
+                  type="button"
+                  onClick={() => setOnlyAbnormal((v) => !v)}
+                  className={`ks-tap h-8 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                    onlyAbnormal
+                      ? 'border-warn-line bg-warn-soft text-warn-ink'
+                      : 'border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink'
+                  }`}
+                >
+                  {subTab === 'events' ? '仅 Warning' : subTab === 'pvcs' ? '仅未绑定' : '仅异常项'}
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => setOnlyAbnormal((v) => !v)}
-                className={`ks-tap h-8 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
-                  onlyAbnormal
-                    ? 'border-warn-line bg-warn-soft text-warn-ink'
-                    : 'border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink'
-                }`}
+                onClick={handleManualRefresh}
+                disabled={refreshing}
+                title="立即刷新集群资源列表"
+                className="ks-tap inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-50"
               >
-                {subTab === 'events' ? '仅 Warning' : '仅异常项'}
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={handleManualRefresh}
-              disabled={refreshing}
-              title="立即刷新集群资源列表"
-              className="ks-tap inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
-            </button>
-
-            <a
-              href="/headlamp/c/main"
-              target="_blank"
-              rel="noopener noreferrer"
-              title="在新标签页打开完整 Headlamp 原生控制台"
-              className="ks-tap hidden h-8 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2.5 text-[11.5px] text-muted hover:border-line-strong hover:text-ink xl:inline-flex"
-            >
-              <Boxes className="h-3 w-3" />
-              <span>Headlamp 原版</span>
-              <ExternalLink className="h-3 w-3" />
-            </a>
+              <a
+                href="/headlamp/c/main"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="在新标签页打开完整 Headlamp 原生控制台"
+                className="ks-tap hidden h-8 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2.5 text-[11.5px] text-muted hover:border-line-strong hover:text-ink 2xl:inline-flex"
+              >
+                <Boxes className="h-3 w-3" />
+                <span>Headlamp 原版</span>
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
           </div>
         </div>
       </div>
@@ -510,13 +842,20 @@ export function ClusterResourcesPage({
               onDiagnose={(p) =>
                 triggerAiForResource('Pod', p.name, p.namespace, `状态=${p.displayStatus}, 重启=${p.restarts}`)
               }
+              onSafeDelete={(p) => triggerSafeDeletePod(p.namespace, p.name, p.displayStatus)}
             />
           ) : subTab === 'deployments' ? (
             <DeploymentsTable
               deployments={filteredDeployments}
               onInspect={(d, tab) =>
                 openInspector(
-                  { kind: 'Deployment', name: d.name, namespace: d.namespace, raw: d.raw },
+                  {
+                    kind: 'Deployment',
+                    name: d.name,
+                    namespace: d.namespace,
+                    raw: d.raw,
+                    deploymentRow: d,
+                  },
                   tab,
                 )
               }
@@ -525,12 +864,107 @@ export function ClusterResourcesPage({
                 setSearch(d.name);
                 setSubTab('pods');
               }}
+              onSafeRestart={(d) => triggerSafeRestart('Deployment', d.namespace, d.name)}
               onDiagnose={(d) =>
                 triggerAiForResource(
                   'Deployment',
                   d.name,
                   d.namespace,
                   `就绪=${d.ready}/${d.desired}, 镜像=${d.images.join(',')}`,
+                )
+              }
+            />
+          ) : subTab === 'statefulsets' ? (
+            <StatefulSetsTable
+              items={filteredStatefulSets}
+              onInspect={(s, tab) =>
+                openInspector(
+                  {
+                    kind: 'StatefulSet',
+                    name: s.name,
+                    namespace: s.namespace,
+                    raw: s.raw,
+                    statefulSetRow: s,
+                  },
+                  tab,
+                )
+              }
+              onFilterPods={(s) => {
+                setNamespaceFilter(s.namespace);
+                setSearch(s.name);
+                setSubTab('pods');
+              }}
+              onSafeRestart={(s) => triggerSafeRestart('StatefulSet', s.namespace, s.name)}
+              onDiagnose={(s) =>
+                triggerAiForResource(
+                  'StatefulSet',
+                  s.name,
+                  s.namespace,
+                  `就绪=${s.ready}/${s.desired}, Service=${s.serviceName}`,
+                )
+              }
+            />
+          ) : subTab === 'cronjobs' ? (
+            <CronJobsTable
+              items={filteredCronJobs}
+              onInspect={(c, tab) =>
+                openInspector(
+                  {
+                    kind: 'CronJob',
+                    name: c.name,
+                    namespace: c.namespace,
+                    raw: c.raw,
+                    cronJobRow: c,
+                  },
+                  tab,
+                )
+              }
+              onDiagnose={(c) =>
+                triggerAiForResource(
+                  'CronJob',
+                  c.name,
+                  c.namespace,
+                  `调度=${c.schedule}, 暂停=${c.suspend}`,
+                )
+              }
+            />
+          ) : subTab === 'pvcs' ? (
+            <PvcsTable
+              items={filteredPvcs}
+              onInspect={(p, tab) =>
+                openInspector(
+                  {
+                    kind: 'PersistentVolumeClaim',
+                    name: p.name,
+                    namespace: p.namespace,
+                    raw: p.raw,
+                    pvcRow: p,
+                  },
+                  tab,
+                )
+              }
+              onDiagnose={(p) =>
+                triggerAiForResource(
+                  'PersistentVolumeClaim',
+                  p.name,
+                  p.namespace,
+                  `状态=${p.phase}, 容量=${p.capacity}, StorageClass=${p.storageClass}`,
+                )
+              }
+            />
+          ) : subTab === 'configmaps' ? (
+            <ConfigMapsTable
+              items={filteredConfigMaps}
+              onInspect={(c, tab) =>
+                openInspector(
+                  {
+                    kind: 'ConfigMap',
+                    name: c.name,
+                    namespace: c.namespace,
+                    raw: c.raw,
+                    configMapRow: c,
+                  },
+                  tab,
                 )
               }
             />
@@ -575,30 +1009,30 @@ export function ClusterResourcesPage({
         </div>
       </div>
 
-      {/* Native Slide-Over Resource Inspector Drawer (Overview / Live Logs / Spec JSON) */}
-      {inspected && (
+      {/* Native Slide-Over Resource Inspector Drawer */}
+      {liveInspected && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[2px]"
           onClick={(e) => {
             if (e.target === e.currentTarget) setInspected(null);
           }}
         >
-          <div className="flex h-full w-full max-w-[680px] flex-col border-l border-line bg-elevated shadow-2xl animate-fade-in">
+          <div className="flex h-full w-full max-w-[720px] flex-col border-l border-line bg-elevated shadow-2xl animate-fade-in">
             {/* Drawer Header */}
             <div className="flex items-start justify-between gap-3 border-b border-line-subtle px-5 py-3.5">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="rounded bg-chip px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-ink-2">
-                    {inspected.kind}
+                    {liveInspected.kind}
                   </span>
-                  {inspected.namespace && (
+                  {liveInspected.namespace && (
                     <span className="font-mono text-[11.5px] text-muted">
-                      {inspected.namespace}
+                      {liveInspected.namespace}
                     </span>
                   )}
                 </div>
                 <h3 className="mt-1 truncate font-mono text-[14.5px] font-semibold text-ink">
-                  {inspected.name}
+                  {liveInspected.name}
                 </h3>
               </div>
 
@@ -606,14 +1040,14 @@ export function ClusterResourcesPage({
                 <button
                   type="button"
                   onClick={() => {
-                    const target = inspected;
+                    const target = liveInspected;
                     setInspected(null);
                     triggerAiForResource(target.kind, target.name, target.namespace);
                   }}
                   className="ks-tap inline-flex items-center gap-1.5 rounded-lg bg-cta px-3 py-1.5 text-[12px] font-semibold text-cta-fg hover:bg-cta-hover"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  <span>AI 诊断此资源</span>
+                  <span>AI 诊断</span>
                 </button>
                 <button
                   type="button"
@@ -638,21 +1072,15 @@ export function ClusterResourcesPage({
                 }`}
               >
                 <FileText className="h-3.5 w-3.5" />
-                <span>概览与事件 ({relatedEvents.length})</span>
+                <span>
+                  概览{relatedEvents.length > 0 ? ` (${relatedEvents.length})` : ''}
+                </span>
               </button>
 
-              {inspected.kind === 'Pod' && inspected.namespace && (
+              {liveInspected.kind === 'Pod' && liveInspected.namespace && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setDrawerTab('logs');
-                    void loadLogsForPod(
-                      inspected.namespace!,
-                      inspected.name,
-                      selectedContainer || inspected.podRow?.containers[0],
-                      tailLines,
-                    );
-                  }}
+                  onClick={() => setDrawerTab('logs')}
                   className={`ks-tap inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium ${
                     drawerTab === 'logs'
                       ? 'bg-surface text-ink shadow-2xs'
@@ -660,7 +1088,7 @@ export function ClusterResourcesPage({
                   }`}
                 >
                   <Terminal className="h-3.5 w-3.5" />
-                  <span>实时容器日志</span>
+                  <span>日志</span>
                 </button>
               )}
 
@@ -674,7 +1102,7 @@ export function ClusterResourcesPage({
                 }`}
               >
                 <Code2 className="h-3.5 w-3.5" />
-                <span>资源定义 (JSON)</span>
+                <span>YAML / JSON</span>
               </button>
             </div>
 
@@ -682,48 +1110,362 @@ export function ClusterResourcesPage({
             <div className="min-h-0 flex-1 overflow-y-auto p-5">
               {drawerTab === 'overview' ? (
                 <div className="space-y-4">
+                  {/* Safe Quick Actions (AI HITL Approval Gated) */}
+                  {liveInspected.namespace &&
+                    (liveInspected.kind === 'Deployment' ||
+                      liveInspected.kind === 'StatefulSet' ||
+                      liveInspected.kind === 'Pod') && (() => {
+                      const currentDesired =
+                        liveInspected.deploymentRow?.desired ??
+                        liveInspected.statefulSetRow?.desired ??
+                        1;
+                      const scaleUnchanged = scaleDraft === currentDesired;
+                      return (
+                        <div className="rounded-xl border border-line-subtle bg-well/65 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-ink">
+                              <ShieldCheck className="h-3.5 w-3.5 text-ok" />
+                              <span>安全快捷运维</span>
+                              <span className="rounded bg-chip px-1.5 py-px text-[10px] font-normal text-muted">
+                                由 AI 走人工审批门控执行
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {(liveInspected.kind === 'Deployment' ||
+                                liveInspected.kind === 'StatefulSet') && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      triggerSafeRestart(
+                                        liveInspected.kind as 'Deployment' | 'StatefulSet',
+                                        liveInspected.namespace!,
+                                        liveInspected.name,
+                                      )
+                                    }
+                                    className="ks-tap inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-ink hover:border-line-strong"
+                                  >
+                                    <RotateCcw className="h-3 w-3 text-chart-1" />
+                                    <span>滚动重启</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowScaleBox((v) => !v)}
+                                    className={`ks-tap inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium ${
+                                      showScaleBox
+                                        ? 'border-info-line bg-info-soft text-info-ink'
+                                        : 'border-line bg-surface text-ink hover:border-line-strong'
+                                    }`}
+                                  >
+                                    <SlidersHorizontal className="h-3 w-3" />
+                                    <span>调整副本数</span>
+                                  </button>
+                                </>
+                              )}
+
+                              {liveInspected.kind === 'Pod' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    triggerSafeDeletePod(
+                                      liveInspected.namespace!,
+                                      liveInspected.name,
+                                      liveInspected.podRow?.displayStatus,
+                                    )
+                                  }
+                                  className="ks-tap inline-flex items-center gap-1 rounded-lg border border-err-line bg-err-soft/75 px-2.5 py-1 text-[11.5px] font-medium text-err-ink hover:bg-err-soft"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>删除 / 重建卡死 Pod</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {showScaleBox &&
+                            (liveInspected.kind === 'Deployment' ||
+                              liveInspected.kind === 'StatefulSet') && (
+                              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-2.5">
+                                <div className="flex items-center gap-2 text-[11.5px] text-ink-2">
+                                  <span>目标副本数：</span>
+                                  <div className="inline-flex items-center rounded-lg border border-line bg-surface">
+                                    <button
+                                      type="button"
+                                      onClick={() => setScaleDraft((v) => Math.max(0, v - 1))}
+                                      aria-label="减少副本"
+                                      className="px-2 py-1 text-muted hover:text-ink"
+                                    >
+                                      <Minus className="h-3 w-3" />
+                                    </button>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={100}
+                                      value={scaleDraft}
+                                      onChange={(e) =>
+                                        setScaleDraft(
+                                          Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                                        )
+                                      }
+                                      className="w-12 bg-transparent text-center font-mono text-[12px] font-semibold text-ink focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => setScaleDraft((v) => Math.min(100, v + 1))}
+                                      aria-label="增加副本"
+                                      className="px-2 py-1 text-muted hover:text-ink"
+                                    >
+                                      <Plus className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                  <span className="font-mono text-[11px] text-muted">
+                                    (当前 {currentDesired})
+                                  </span>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  disabled={scaleUnchanged}
+                                  title={
+                                    scaleUnchanged
+                                      ? '目标副本数与当前一致，请先增减数值'
+                                      : `将副本数从 ${currentDesired} 调整为 ${scaleDraft}`
+                                  }
+                                  onClick={() =>
+                                    triggerSafeScale(
+                                      liveInspected.kind as 'Deployment' | 'StatefulSet',
+                                      liveInspected.namespace!,
+                                      liveInspected.name,
+                                      currentDesired,
+                                      scaleDraft,
+                                    )
+                                  }
+                                  className="ks-tap rounded-lg bg-cta px-3 py-1 text-[11.5px] font-medium text-cta-fg hover:bg-cta-hover disabled:cursor-not-allowed disabled:opacity-45"
+                                >
+                                  {scaleUnchanged
+                                    ? `当前已是 ${currentDesired} 副本`
+                                    : `发起审批调整为 ${scaleDraft} 副本`}
+                                </button>
+                              </div>
+                            )}
+                        </div>
+                      );
+                    })()}
+
                   {/* Metadata Grid */}
                   <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-line-subtle bg-surface p-3.5 text-[12px]">
                     <div>
                       <div className="text-[11px] text-muted">创建时间</div>
                       <div className="mt-0.5 font-mono text-ink">
-                        {formatK8sAge(inspected.raw.metadata.creationTimestamp)} 前
+                        {formatK8sAge(liveInspected.raw.metadata.creationTimestamp)} 前
                       </div>
                     </div>
-                    {inspected.podRow && (
+
+                    {liveInspected.podRow && (
                       <>
                         <div>
                           <div className="text-[11px] text-muted">当前状态</div>
                           <div className="mt-0.5 font-mono font-semibold text-ink">
-                            {inspected.podRow.displayStatus} ({inspected.podRow.readyCount}/
-                            {inspected.podRow.totalContainers})
+                            {liveInspected.podRow.displayStatus} ({liveInspected.podRow.readyCount}/
+                            {liveInspected.podRow.totalContainers})
                           </div>
                         </div>
                         <div>
                           <div className="text-[11px] text-muted">Pod IP / 节点</div>
                           <div className="mt-0.5 font-mono text-ink">
-                            {inspected.podRow.podIP} · {inspected.podRow.nodeName}
+                            {liveInspected.podRow.podIP} · {liveInspected.podRow.nodeName}
                           </div>
                         </div>
                         <div>
                           <div className="text-[11px] text-muted">容器镜像</div>
-                          <div className="mt-0.5 truncate font-mono text-ink" title={inspected.podRow.images.join(', ')}>
-                            {inspected.podRow.images.join(', ') || '-'}
+                          <div
+                            className="mt-0.5 truncate font-mono text-ink"
+                            title={liveInspected.podRow.images.join(', ')}
+                          >
+                            {liveInspected.podRow.images.join(', ') || '-'}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {liveInspected.deploymentRow && (
+                      <>
+                        <div>
+                          <div className="text-[11px] text-muted">副本状态</div>
+                          <div className="mt-0.5 font-mono font-semibold text-ink">
+                            {liveInspected.deploymentRow.ready}/{liveInspected.deploymentRow.desired} Ready
+                            （更新 {liveInspected.deploymentRow.updated}）
+                          </div>
+                        </div>
+                        <div className="col-span-2">
+                          <div className="text-[11px] text-muted">容器镜像</div>
+                          <div className="mt-0.5 truncate font-mono text-ink">
+                            {liveInspected.deploymentRow.images.join(', ') || '-'}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {liveInspected.statefulSetRow && (
+                      <>
+                        <div>
+                          <div className="text-[11px] text-muted">副本状态</div>
+                          <div className="mt-0.5 font-mono font-semibold text-ink">
+                            {liveInspected.statefulSetRow.ready}/{liveInspected.statefulSetRow.desired} Ready
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-muted">Headless Service</div>
+                          <div className="mt-0.5 font-mono text-ink">
+                            {liveInspected.statefulSetRow.serviceName}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-muted">容器镜像</div>
+                          <div className="mt-0.5 truncate font-mono text-ink">
+                            {liveInspected.statefulSetRow.images.join(', ') || '-'}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {liveInspected.cronJobRow && (
+                      <>
+                        <div>
+                          <div className="text-[11px] text-muted">Cron 调度表达式</div>
+                          <div className="mt-0.5 font-mono font-semibold text-ink">
+                            {liveInspected.cronJobRow.schedule}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-muted">状态 / 活跃任务</div>
+                          <div className="mt-0.5 font-mono text-ink">
+                            {liveInspected.cronJobRow.suspend ? '已暂停' : '启用中'} · 活跃{' '}
+                            {liveInspected.cronJobRow.activeCount}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-muted">上次调度</div>
+                          <div className="mt-0.5 font-mono text-ink">
+                            {liveInspected.cronJobRow.lastScheduleTime
+                              ? `${formatK8sAge(liveInspected.cronJobRow.lastScheduleTime)} 前`
+                              : '尚未调度'}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {liveInspected.pvcRow && (
+                      <>
+                        <div>
+                          <div className="text-[11px] text-muted">绑定状态 / 容量</div>
+                          <div className="mt-0.5 font-mono font-semibold text-ink">
+                            {liveInspected.pvcRow.phase} · {liveInspected.pvcRow.capacity}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-muted">StorageClass</div>
+                          <div className="mt-0.5 font-mono text-ink">
+                            {liveInspected.pvcRow.storageClass}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-muted">访问模式 / 卷名</div>
+                          <div className="mt-0.5 truncate font-mono text-ink">
+                            {liveInspected.pvcRow.accessModes.join(', ') || '-'} ·{' '}
+                            {liveInspected.pvcRow.volumeName}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {liveInspected.configMapRow && (
+                      <>
+                        <div>
+                          <div className="text-[11px] text-muted">配置条目数 / 体积</div>
+                          <div className="mt-0.5 font-mono font-semibold text-ink">
+                            {liveInspected.configMapRow.dataCount} 项 ·{' '}
+                            {formatBytesSize(liveInspected.configMapRow.totalBytes)}
                           </div>
                         </div>
                       </>
                     )}
                   </div>
 
+                  {/* Embedded 1h CPU & Memory History Trend Charts for Pod / Deployment / StatefulSet */}
+                  {liveInspected.namespace &&
+                    (liveInspected.kind === 'Pod' ||
+                      liveInspected.kind === 'Deployment' ||
+                      liveInspected.kind === 'StatefulSet') && (
+                      <WorkloadMetricsCard
+                        key={`${liveInspected.kind}/${liveInspected.namespace}/${liveInspected.name}`}
+                        kind={liveInspected.kind}
+                        namespace={liveInspected.namespace}
+                        name={liveInspected.name}
+                      />
+                    )}
+
+                  {/* ConfigMap Data Preview */}
+                  {liveInspected.kind === 'ConfigMap' && (
+                    <div>
+                      <div className="mb-2 text-[11.5px] font-semibold text-ink-2">
+                        配置数据 Data ({inspectedConfigMapData.length} 项)
+                      </div>
+                      {inspectedConfigMapData.length === 0 ? (
+                        <div className="rounded-xl border border-line-subtle bg-well/60 px-3.5 py-4 text-[12px] text-muted">
+                          该 ConfigMap 不包含文本数据条目。
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {inspectedConfigMapData.map(([k, val]) => (
+                            <div
+                              key={k}
+                              className="overflow-hidden rounded-xl border border-line-subtle bg-surface"
+                            >
+                              <div className="flex items-center justify-between border-b border-line-subtle bg-well/60 px-3 py-1.5">
+                                <span className="font-mono text-[11.5px] font-semibold text-ink">
+                                  {k}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void copyToClipboard(val).then((ok) => {
+                                      if (ok) {
+                                        setCopiedCmKey(k);
+                                        window.setTimeout(() => setCopiedCmKey(null), 1500);
+                                      }
+                                    });
+                                  }}
+                                  className="ks-tap inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-muted hover:bg-chip hover:text-ink"
+                                >
+                                  {copiedCmKey === k ? (
+                                    <Check className="h-3 w-3 text-ok" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  <span>{copiedCmKey === k ? '已复制' : '复制值'}</span>
+                                </button>
+                              </div>
+                              <pre className="max-h-52 overflow-auto bg-code p-3 font-mono text-[11px] leading-relaxed text-ink-2 whitespace-pre-wrap break-all">
+                                {val}
+                              </pre>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Labels */}
-                  {inspected.raw.metadata.labels &&
-                    Object.keys(inspected.raw.metadata.labels).length > 0 && (
+                  {liveInspected.raw.metadata.labels &&
+                    Object.keys(liveInspected.raw.metadata.labels).length > 0 && (
                       <div>
                         <div className="mb-1.5 text-[11.5px] font-semibold text-ink-2">
                           标签 Labels
                         </div>
                         <div className="flex flex-wrap gap-1.5">
-                          {Object.entries(inspected.raw.metadata.labels).map(([k, v]) => (
+                          {Object.entries(liveInspected.raw.metadata.labels).map(([k, v]) => (
                             <span
                               key={k}
                               className="rounded-md border border-line-subtle bg-well px-2 py-0.5 font-mono text-[11px] text-ink-2"
@@ -770,105 +1512,51 @@ export function ClusterResourcesPage({
                     )}
                   </div>
                 </div>
-              ) : drawerTab === 'logs' && inspected.kind === 'Pod' && inspected.namespace ? (
-                <div className="flex h-full flex-col gap-3">
+              ) : drawerTab === 'logs' && liveInspected.kind === 'Pod' && liveInspected.namespace ? (
+                <PodLogsDrawerTab
+                  key={`${liveInspected.namespace}/${liveInspected.name}`}
+                  namespace={liveInspected.namespace}
+                  podName={liveInspected.name}
+                  containers={liveInspected.podRow?.containers || []}
+                  restarts={liveInspected.podRow?.restarts || 0}
+                />
+              ) : (
+                <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      {(inspected.podRow?.containers.length ?? 0) > 1 && (
-                        <select
-                          value={selectedContainer}
-                          onChange={(e) => {
-                            const c = e.target.value;
-                            setSelectedContainer(c);
-                            void loadLogsForPod(inspected.namespace!, inspected.name, c, tailLines);
-                          }}
-                          className="h-7 rounded-md border border-line bg-surface px-2 font-mono text-[11.5px] text-ink"
+                      <div className="inline-flex rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]">
+                        <button
+                          type="button"
+                          onClick={() => setSpecFormat('yaml')}
+                          className={`ks-tap rounded-md px-2.5 py-0.5 font-mono font-medium transition-colors ${
+                            specFormat === 'yaml'
+                              ? 'bg-surface text-ink shadow-2xs'
+                              : 'text-muted hover:text-ink'
+                          }`}
                         >
-                          {inspected.podRow?.containers.map((c) => (
-                            <option key={c} value={c}>
-                              容器: {c}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      <select
-                        value={tailLines}
-                        onChange={(e) => {
-                          const n = Number(e.target.value);
-                          setTailLines(n);
-                          void loadLogsForPod(
-                            inspected.namespace!,
-                            inspected.name,
-                            selectedContainer || inspected.podRow?.containers[0],
-                            n,
-                          );
-                        }}
-                        className="h-7 rounded-md border border-line bg-surface px-2 font-mono text-[11.5px] text-ink"
-                      >
-                        <option value={100}>最近 100 行</option>
-                        <option value={200}>最近 200 行</option>
-                        <option value={500}>最近 500 行</option>
-                      </select>
+                          YAML
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSpecFormat('json')}
+                          className={`ks-tap rounded-md px-2.5 py-0.5 font-mono font-medium transition-colors ${
+                            specFormat === 'json'
+                              ? 'bg-surface text-ink shadow-2xs'
+                              : 'text-muted hover:text-ink'
+                          }`}
+                        >
+                          JSON
+                        </button>
+                      </div>
+                      <span className="text-[11px] text-muted">
+                        已自动隐藏冗余 managedFields 字段
+                      </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void loadLogsForPod(
-                            inspected.namespace!,
-                            inspected.name,
-                            selectedContainer || inspected.podRow?.containers[0],
-                            tailLines,
-                          )
-                        }
-                        className="ks-tap inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-[11px] text-ink-2 hover:text-ink"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${logsLoading ? 'animate-spin' : ''}`} />
-                        <span>刷新日志</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void copyToClipboard(logsText).then((ok) => {
-                            if (ok) {
-                              setCopiedLogs(true);
-                              window.setTimeout(() => setCopiedLogs(false), 1600);
-                            }
-                          });
-                        }}
-                        className="ks-tap inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-[11px] text-ink-2 hover:text-ink"
-                      >
-                        {copiedLogs ? (
-                          <Check className="h-3 w-3 text-ok" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        <span>{copiedLogs ? '已复制' : '复制'}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {logsError ? (
-                    <div className="rounded-lg border border-err-line bg-err-soft p-3 text-[12px] text-err-ink">
-                      {logsError}
-                    </div>
-                  ) : (
-                    <pre className="min-h-[320px] flex-1 overflow-auto rounded-xl border border-line-subtle bg-code p-3.5 font-mono text-[11.5px] leading-relaxed text-ink-2 whitespace-pre-wrap break-all">
-                      {logsLoading ? '正在拉取容器日志...' : logsText}
-                    </pre>
-                  )}
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11.5px] text-muted">
-                      已自动隐藏冗余 managedFields 字段
-                    </span>
                     <button
                       type="button"
                       onClick={() => {
-                        void copyToClipboard(inspectedSpecJson).then((ok) => {
+                        void copyToClipboard(inspectedSpecText).then((ok) => {
                           if (ok) {
                             setCopiedSpec(true);
                             window.setTimeout(() => setCopiedSpec(false), 1600);
@@ -882,12 +1570,11 @@ export function ClusterResourcesPage({
                       ) : (
                         <Copy className="h-3 w-3" />
                       )}
-                      <span>{copiedSpec ? '已复制' : '复制 JSON'}</span>
+                      <span>{copiedSpec ? '已复制' : `复制 ${specFormat.toUpperCase()}`}</span>
                     </button>
                   </div>
-                  <pre className="overflow-auto rounded-xl border border-line-subtle bg-code p-3.5 font-mono text-[11.5px] leading-relaxed text-ink-2">
-                    {inspectedSpecJson}
-                  </pre>
+
+                  <CodeHighlightView code={inspectedSpecText} format={specFormat} />
                 </div>
               )}
             </div>
@@ -905,10 +1592,12 @@ function PodsTable({
   pods,
   onInspect,
   onDiagnose,
+  onSafeDelete,
 }: {
   pods: K8sPodRow[];
   onInspect: (pod: K8sPodRow, tab: 'overview' | 'logs' | 'spec') => void;
   onDiagnose: (pod: K8sPodRow) => void;
+  onSafeDelete: (pod: K8sPodRow) => void;
 }) {
   if (pods.length === 0) {
     return (
@@ -1013,6 +1702,16 @@ function PodsTable({
                     >
                       配置
                     </button>
+                    {p.isAbnormal && (
+                      <button
+                        type="button"
+                        onClick={() => onSafeDelete(p)}
+                        title="通过 AI 审批门控安全删除卡死 Pod 以触发重建"
+                        className="ks-tap rounded-md border border-err-line bg-err-soft/75 px-2 py-1 text-[11px] font-medium text-err-ink hover:bg-err-soft"
+                      >
+                        重建
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onDiagnose(p)}
@@ -1036,11 +1735,13 @@ function DeploymentsTable({
   deployments,
   onInspect,
   onFilterPods,
+  onSafeRestart,
   onDiagnose,
 }: {
   deployments: K8sDeploymentRow[];
   onInspect: (d: K8sDeploymentRow, tab: 'overview' | 'spec') => void;
   onFilterPods: (d: K8sDeploymentRow) => void;
+  onSafeRestart: (d: K8sDeploymentRow) => void;
   onDiagnose: (d: K8sDeploymentRow) => void;
 }) {
   if (deployments.length === 0) {
@@ -1112,10 +1813,18 @@ function DeploymentsTable({
                     </button>
                     <button
                       type="button"
+                      onClick={() => onSafeRestart(d)}
+                      title="经 AI 审批门控触发滚动重启"
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:border-line-strong hover:text-ink"
+                    >
+                      重启
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onInspect(d, 'spec')}
                       className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:border-line-strong hover:text-ink"
                     >
-                      配置
+                      YAML
                     </button>
                     <button
                       type="button"
@@ -1124,6 +1833,387 @@ function DeploymentsTable({
                     >
                       <Sparkles className="h-3 w-3" />
                       <span>AI 诊断</span>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function StatefulSetsTable({
+  items,
+  onInspect,
+  onFilterPods,
+  onSafeRestart,
+  onDiagnose,
+}: {
+  items: K8sStatefulSetRow[];
+  onInspect: (s: K8sStatefulSetRow, tab: 'overview' | 'spec') => void;
+  onFilterPods: (s: K8sStatefulSetRow) => void;
+  onSafeRestart: (s: K8sStatefulSetRow) => void;
+  onDiagnose: (s: K8sStatefulSetRow) => void;
+}) {
+  if (items.length === 0) {
+    return (
+      <div className="ks-card rounded-xl py-16 text-center text-[13px] text-muted">
+        当前筛选条件下暂无 StatefulSet
+      </div>
+    );
+  }
+  return (
+    <div className="ks-card overflow-hidden rounded-xl">
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-[12.5px]">
+          <thead>
+            <tr className="border-b border-line-subtle bg-well/60 text-[11px] font-medium text-muted">
+              <th className="px-4 py-2.5">命名空间 / StatefulSet</th>
+              <th className="px-3 py-2.5">副本状态</th>
+              <th className="hidden px-3 py-2.5 md:table-cell">Service / 镜像</th>
+              <th className="px-3 py-2.5">存活</th>
+              <th className="px-4 py-2.5 text-right">快捷操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line-subtle">
+            {items.map((s) => (
+              <tr
+                key={s.uid}
+                onClick={() => onInspect(s, 'overview')}
+                className="cursor-pointer transition-colors hover:bg-surface-hover"
+              >
+                <td className="px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-chip px-1.5 py-0.5 font-mono text-[10.5px] text-muted">
+                      {s.namespace}
+                    </span>
+                    <span className="font-mono font-medium text-ink">{s.name}</span>
+                  </div>
+                </td>
+                <td className="px-3 py-2.5">
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums ${
+                      s.isHealthy
+                        ? 'border-ok-line bg-ok-soft text-ok-ink'
+                        : 'border-warn-line bg-warn-soft text-warn-ink'
+                    }`}
+                  >
+                    {s.ready}/{s.desired} Ready
+                  </span>
+                </td>
+                <td className="hidden max-w-[280px] truncate px-3 py-2.5 font-mono text-[11.5px] text-muted md:table-cell">
+                  {s.serviceName} · {s.images.map(shortImage).join(', ') || '-'}
+                </td>
+                <td className="px-3 py-2.5 font-mono text-[11.5px] tabular-nums text-muted">
+                  {formatK8sAge(s.createdAt)}
+                </td>
+                <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                  <div
+                    className="inline-flex items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onFilterPods(s)}
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:border-line-strong hover:text-ink"
+                    >
+                      关联 Pod
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSafeRestart(s)}
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:border-line-strong hover:text-ink"
+                    >
+                      重启
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onInspect(s, 'spec')}
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:border-line-strong hover:text-ink"
+                    >
+                      YAML
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDiagnose(s)}
+                      className="ks-tap inline-flex items-center gap-1 rounded-md border border-info-line bg-info-soft/75 px-2 py-1 text-[11px] font-medium text-info-ink hover:bg-info-soft"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>AI 诊断</span>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function CronJobsTable({
+  items,
+  onInspect,
+  onDiagnose,
+}: {
+  items: K8sCronJobRow[];
+  onInspect: (c: K8sCronJobRow, tab: 'overview' | 'spec') => void;
+  onDiagnose: (c: K8sCronJobRow) => void;
+}) {
+  if (items.length === 0) {
+    return (
+      <div className="ks-card rounded-xl py-16 text-center text-[13px] text-muted">
+        当前筛选条件下暂无 CronJob
+      </div>
+    );
+  }
+  return (
+    <div className="ks-card overflow-hidden rounded-xl">
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-[12.5px]">
+          <thead>
+            <tr className="border-b border-line-subtle bg-well/60 text-[11px] font-medium text-muted">
+              <th className="px-4 py-2.5">命名空间 / CronJob</th>
+              <th className="px-3 py-2.5">调度表达式</th>
+              <th className="px-3 py-2.5">状态 / 活跃</th>
+              <th className="px-3 py-2.5">上次调度</th>
+              <th className="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line-subtle">
+            {items.map((c) => (
+              <tr
+                key={c.uid}
+                onClick={() => onInspect(c, 'overview')}
+                className="cursor-pointer transition-colors hover:bg-surface-hover"
+              >
+                <td className="px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-chip px-1.5 py-0.5 font-mono text-[10.5px] text-muted">
+                      {c.namespace}
+                    </span>
+                    <span className="font-mono font-medium text-ink">{c.name}</span>
+                  </div>
+                </td>
+                <td className="px-3 py-2.5 font-mono text-[12px] text-ink-2">{c.schedule}</td>
+                <td className="px-3 py-2.5">
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                      c.suspend
+                        ? 'border-warn-line bg-warn-soft text-warn-ink'
+                        : 'border-ok-line bg-ok-soft text-ok-ink'
+                    }`}
+                  >
+                    {c.suspend ? 'Suspended' : 'Active'} ({c.activeCount})
+                  </span>
+                </td>
+                <td className="px-3 py-2.5 font-mono text-[11.5px] tabular-nums text-muted">
+                  {c.lastScheduleTime ? `${formatK8sAge(c.lastScheduleTime)} 前` : '尚未触发'}
+                </td>
+                <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                  <div
+                    className="inline-flex items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onInspect(c, 'spec')}
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:text-ink"
+                    >
+                      YAML
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDiagnose(c)}
+                      className="ks-tap inline-flex items-center gap-1 rounded-md border border-info-line bg-info-soft/75 px-2 py-1 text-[11px] font-medium text-info-ink hover:bg-info-soft"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>AI 诊断</span>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function PvcsTable({
+  items,
+  onInspect,
+  onDiagnose,
+}: {
+  items: K8sPvcRow[];
+  onInspect: (p: K8sPvcRow, tab: 'overview' | 'spec') => void;
+  onDiagnose: (p: K8sPvcRow) => void;
+}) {
+  if (items.length === 0) {
+    return (
+      <div className="ks-card rounded-xl py-16 text-center text-[13px] text-muted">
+        当前筛选条件下暂无持久卷声明 (PVC)
+      </div>
+    );
+  }
+  return (
+    <div className="ks-card overflow-hidden rounded-xl">
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-[12.5px]">
+          <thead>
+            <tr className="border-b border-line-subtle bg-well/60 text-[11px] font-medium text-muted">
+              <th className="px-4 py-2.5">命名空间 / PVC</th>
+              <th className="px-3 py-2.5">状态</th>
+              <th className="px-3 py-2.5">容量</th>
+              <th className="hidden px-3 py-2.5 md:table-cell">StorageClass / 访问模式</th>
+              <th className="px-3 py-2.5">存活</th>
+              <th className="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line-subtle">
+            {items.map((p) => (
+              <tr
+                key={p.uid}
+                onClick={() => onInspect(p, 'overview')}
+                className="cursor-pointer transition-colors hover:bg-surface-hover"
+              >
+                <td className="px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-chip px-1.5 py-0.5 font-mono text-[10.5px] text-muted">
+                      {p.namespace}
+                    </span>
+                    <span className="font-mono font-medium text-ink">{p.name}</span>
+                  </div>
+                </td>
+                <td className="px-3 py-2.5">
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                      p.isBound
+                        ? 'border-ok-line bg-ok-soft text-ok-ink'
+                        : 'border-warn-line bg-warn-soft text-warn-ink'
+                    }`}
+                  >
+                    {p.phase}
+                  </span>
+                </td>
+                <td className="px-3 py-2.5 font-mono text-[12px] font-medium tabular-nums text-ink">
+                  {p.capacity}
+                </td>
+                <td className="hidden px-3 py-2.5 font-mono text-[11.5px] text-muted md:table-cell">
+                  {p.storageClass} · {p.accessModes.join(', ') || '-'}
+                </td>
+                <td className="px-3 py-2.5 font-mono text-[11.5px] tabular-nums text-muted">
+                  {formatK8sAge(p.createdAt)}
+                </td>
+                <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                  <div
+                    className="inline-flex items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onInspect(p, 'spec')}
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:text-ink"
+                    >
+                      YAML
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDiagnose(p)}
+                      className="ks-tap inline-flex items-center gap-1 rounded-md border border-info-line bg-info-soft/75 px-2 py-1 text-[11px] font-medium text-info-ink hover:bg-info-soft"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>AI 诊断</span>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function ConfigMapsTable({
+  items,
+  onInspect,
+}: {
+  items: K8sConfigMapRow[];
+  onInspect: (c: K8sConfigMapRow, tab: 'overview' | 'spec') => void;
+}) {
+  if (items.length === 0) {
+    return (
+      <div className="ks-card rounded-xl py-16 text-center text-[13px] text-muted">
+        当前筛选条件下暂无 ConfigMap
+      </div>
+    );
+  }
+  return (
+    <div className="ks-card overflow-hidden rounded-xl">
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-[12.5px]">
+          <thead>
+            <tr className="border-b border-line-subtle bg-well/60 text-[11px] font-medium text-muted">
+              <th className="px-4 py-2.5">命名空间 / ConfigMap</th>
+              <th className="px-3 py-2.5">键数 / 大小</th>
+              <th className="hidden px-3 py-2.5 md:table-cell">包含配置键</th>
+              <th className="px-3 py-2.5">存活</th>
+              <th className="px-4 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line-subtle">
+            {items.map((c) => (
+              <tr
+                key={c.uid}
+                onClick={() => onInspect(c, 'overview')}
+                className="cursor-pointer transition-colors hover:bg-surface-hover"
+              >
+                <td className="px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-chip px-1.5 py-0.5 font-mono text-[10.5px] text-muted">
+                      {c.namespace}
+                    </span>
+                    <span className="font-mono font-medium text-ink">{c.name}</span>
+                  </div>
+                </td>
+                <td className="px-3 py-2.5 font-mono text-[11.5px] tabular-nums text-ink-2">
+                  {c.dataCount} 项 · {formatBytesSize(c.totalBytes)}
+                </td>
+                <td
+                  className="hidden max-w-[320px] truncate px-3 py-2.5 font-mono text-[11.5px] text-muted md:table-cell"
+                  title={c.keys.join(', ')}
+                >
+                  {c.keys.slice(0, 4).join(', ') || '(空)'}
+                  {c.keys.length > 4 ? ` +${c.keys.length - 4}` : ''}
+                </td>
+                <td className="px-3 py-2.5 font-mono text-[11.5px] tabular-nums text-muted">
+                  {formatK8sAge(c.createdAt)}
+                </td>
+                <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                  <div
+                    className="inline-flex items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onInspect(c, 'overview')}
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:text-ink"
+                    >
+                      查看数据
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onInspect(c, 'spec')}
+                      className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:text-ink"
+                    >
+                      YAML
                     </button>
                   </div>
                 </td>
@@ -1272,7 +2362,7 @@ function ServicesTable({
                     type="button"
                     className="ks-tap rounded-md border border-line-subtle bg-surface px-2 py-1 text-[11px] text-ink-2 hover:text-ink"
                   >
-                    查看
+                    YAML
                   </button>
                 </td>
               </tr>

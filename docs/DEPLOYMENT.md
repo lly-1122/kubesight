@@ -1,6 +1,6 @@
-# KubeSight v1.0 完整部署指南
+# KubeSight v1.1 完整部署指南
 
-本文档介绍如何在 **K3s** 或标准 **Kubernetes** 集群上从零部署 KubeSight v1.0 全栈组件，包括：
+本文档介绍如何在 **K3s** 或标准 **Kubernetes** 集群上从零部署 KubeSight v1.1 全栈组件，包括：
 
 - **Prometheus + Alertmanager**（节点/容器指标采集 + 业务异常告警 Webhook）
 - **kagent**（CNCF Sandbox AI SRE 智能体编排与人工审批引擎）
@@ -157,11 +157,11 @@ kubectl set env deploy/alert-dispatcher -n kagent KUBESIGHT_URL="http://<你的�
 ### Step 6：构建并部署 KubeSight UI 镜像
 
 ```bash
-docker build -t <your-registry>/kubesight-ui:v1.0 .
-docker push <your-registry>/kubesight-ui:v1.0
+docker build -t <your-registry>/kubesight-ui:v1.1 .
+docker push <your-registry>/kubesight-ui:v1.1
 ```
 
-编辑 `deploy/kubesight-ui-deployment.yaml`，将 `image: kubesight-ui:v1.0` 替换为你的镜像地址，然后部署：
+编辑 `deploy/kubesight-ui-deployment.yaml`，将 `image: kubesight-ui:v1.1` 替换为你的镜像地址，然后部署：
 
 ```bash
 kubectl apply -f deploy/kubesight-ui-deployment.yaml
@@ -193,6 +193,8 @@ expr: max_over_time(kube_pod_container_status_waiting_reason{namespace=~"biz-tes
 ```bash
 kubectl apply -f deploy/prometheus-rules.yaml
 ```
+
+> **授权业务命名空间自愈权限（最小权限原则）**：默认 `deploy/kubesight-stack.yaml` 仅在 `biz-test` 中创建了 `Role/kagent-biz-remediation`。若希望 AI 审批通过后也能修复你自己的业务命名空间（如 `prod-api`），可将 `kagent-biz-remediation` 的 `Role` 与 `RoleBinding` 复制一份到对应命名空间即可（所有写操作仍强制经过 KubeSight 人工审批门控）。
 
 ### 3. 可选：开启 Telegram 告警通知
 

@@ -289,3 +289,69 @@ export async function fetchTelemetryRange(
     netTxSeries,
   };
 }
+
+export type WorkloadMetricKind = 'Pod' | 'Deployment' | 'StatefulSet';
+
+export interface WorkloadHistorySeries {
+  windowMinutes: TimeRangeMinutes;
+  cpuMillicoresSeries: TimeSeriesPoint[];
+  memMiBSeries: TimeSeriesPoint[];
+  fetchedAt: number;
+}
+
+function escapePromLabelValue(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function escapePromRegex(val: string): string {
+  return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function buildWorkloadPromQueries(
+  kind: WorkloadMetricKind,
+  namespace: string,
+  name: string,
+  rateWindow = '2m',
+): { cpuQuery: string; memQuery: string } {
+  const ns = escapePromLabelValue(namespace);
+  let podSelector: string;
+  if (kind === 'Pod') {
+    podSelector = `pod="${escapePromLabelValue(name)}"`;
+  } else if (kind === 'StatefulSet') {
+    podSelector = `pod=~"^${escapePromRegex(name)}-[0-9]+$"`;
+  } else {
+    // Deployment pods follow <deploy>-<rs-hash(6..10)>-<pod-hash(5)>
+    podSelector = `pod=~"^${escapePromRegex(name)}-[a-z0-9]{6,10}-[a-z0-9]{5}$"`;
+  }
+
+  const baseFilter = `namespace="${ns}",${podSelector},container!="",container!="POD"`;
+  return {
+    cpuQuery: `sum(rate(container_cpu_usage_seconds_total{${baseFilter}}[${rateWindow}]))`,
+    memQuery: `sum(container_memory_working_set_bytes{${baseFilter}})`,
+  };
+}
+
+export async function fetchWorkloadHistory(
+  kind: WorkloadMetricKind,
+  namespace: string,
+  name: string,
+  windowMinutes: TimeRangeMinutes = 60,
+): Promise<WorkloadHistorySeries> {
+  const endSec = Math.floor(Date.now() / 1000);
+  const startSec = endSec - windowMinutes * 60;
+  const stepSec = windowMinutes === 15 ? 15 : windowMinutes === 60 ? 60 : 300;
+  const rateWin = windowMinutes === 15 ? '1m' : '2m';
+
+  const { cpuQuery, memQuery } = buildWorkloadPromQueries(kind, namespace, name, rateWin);
+  const [cpuMillicoresSeries, memMiBSeries] = await Promise.all([
+    promRangeQuery(cpuQuery, startSec, endSec, stepSec, 1000), // cores -> millicores (m)
+    promRangeQuery(memQuery, startSec, endSec, stepSec, 1 / (1024 * 1024)), // bytes -> MiB
+  ]);
+
+  return {
+    windowMinutes,
+    cpuMillicoresSeries,
+    memMiBSeries,
+    fetchedAt: Date.now(),
+  };
+}

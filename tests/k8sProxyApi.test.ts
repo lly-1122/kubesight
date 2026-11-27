@@ -3,8 +3,12 @@ import { describe, it } from 'node:test';
 import {
   formatK8sMemory,
   parseClusterDeepLink,
+  parseConfigMapRow,
+  parseCronJobRow,
   parseDeploymentRow,
   parsePodRow,
+  parsePvcRow,
+  parseStatefulSetRow,
   stripManagedFields,
 } from '../src/lib/k8sProxyApi.ts';
 
@@ -82,5 +86,54 @@ describe('k8sProxyApi native cluster parsers', () => {
       status: { readyReplicas: 1, availableReplicas: 1, unavailableReplicas: 0 },
     });
     assert.equal(dep.isHealthy, true);
+  });
+
+  it('parses StatefulSet, CronJob, PVC, ConfigMap rows and deep links', () => {
+    const sts = parseStatefulSetRow({
+      metadata: { name: 'pg', namespace: 'db' },
+      spec: { replicas: 2, serviceName: 'pg-headless', template: { spec: { containers: [{ image: 'postgres:16' }] } } },
+      status: { readyReplicas: 1, currentReplicas: 2 },
+    });
+    assert.equal(sts.isHealthy, false);
+    assert.equal(sts.serviceName, 'pg-headless');
+
+    const cj = parseCronJobRow({
+      metadata: { name: 'nightly-backup', namespace: 'ops' },
+      spec: { schedule: '0 2 * * *', suspend: false },
+      status: { active: [{ name: 'job-1' }], lastScheduleTime: '2026-11-26T02:00:00Z' },
+    });
+    assert.equal(cj.schedule, '0 2 * * *');
+    assert.equal(cj.activeCount, 1);
+
+    const pvc = parsePvcRow({
+      metadata: { name: 'kagent-postgresql', namespace: 'kagent' },
+      spec: { storageClassName: 'local-path', accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '500Mi' } } },
+      status: { phase: 'Bound', capacity: { storage: '500Mi' } },
+    });
+    assert.equal(pvc.isBound, true);
+    assert.equal(pvc.capacity, '500Mi');
+
+    const cm = parseConfigMapRow({
+      metadata: { name: 'kubesight-ui-nginx', namespace: 'kagent' },
+      data: { 'default.conf': 'server { listen 80; }' },
+    });
+    assert.equal(cm.dataCount, 1);
+    assert.deepEqual(cm.keys, ['default.conf']);
+    assert.ok(cm.totalBytes > 10);
+
+    assert.deepEqual(parseClusterDeepLink('/c/main/statefulsets/db/pg'), {
+      tab: 'statefulsets',
+      namespace: 'db',
+      inspect: { kind: 'StatefulSet', namespace: 'db', name: 'pg' },
+    });
+    assert.deepEqual(parseClusterDeepLink('/c/main/pvcs/kagent/kagent-postgresql'), {
+      tab: 'pvcs',
+      namespace: 'kagent',
+      inspect: { kind: 'PersistentVolumeClaim', namespace: 'kagent', name: 'kagent-postgresql' },
+    });
+    assert.deepEqual(parseClusterDeepLink('/c/main/configmaps?namespaces=kagent'), {
+      tab: 'configmaps',
+      namespace: 'kagent',
+    });
   });
 });

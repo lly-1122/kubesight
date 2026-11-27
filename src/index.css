@@ -56,8 +56,8 @@
   /* Default: Crisp Daylight White Theme (Linear / Vercel Light) */
   :root,
   [data-theme="light"] {
-    --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --font-sans: "Plus Jakarta Sans Variable", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono Variable", "Cascadia Mono", "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
 
     --ks-canvas: #f6f7f9;
     --ks-nav: rgba(255, 255, 255, 0.86);
@@ -76,9 +76,9 @@
     --ks-border: rgba(15, 23, 42, 0.115);
     --ks-border-strong: rgba(15, 23, 42, 0.22);
 
-    --ks-ink: #111318;
-    --ks-ink-2: #475062;
-    --ks-muted: #6b7280;
+    --ks-ink: #0f131a;
+    --ks-ink-2: #3b4454;
+    --ks-muted: #5c6576;
 
     --ks-cta: #111318;
     --ks-cta-hover: #262a33;
@@ -141,9 +141,9 @@
     --ks-border: rgba(255, 255, 255, 0.115);
     --ks-border-strong: rgba(255, 255, 255, 0.22);
 
-    --ks-ink: #f0f0f3;
-    --ks-ink-2: #a6a6b4;
-    --ks-muted: #858594;
+    --ks-ink: #f4f5f8;
+    --ks-ink-2: #c2c5d3;
+    --ks-muted: #9397a8;
 
     --ks-cta: #f0f0f3;
     --ks-cta-hover: #ffffff;
@@ -195,14 +195,17 @@
     background-color: var(--ks-canvas);
     color: var(--ks-ink);
     font-family: var(--font-sans);
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
+    font-weight: 450;
+    font-optical-sizing: auto;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: auto;
   }
 
   code,
   pre,
   .font-mono {
     font-family: var(--font-mono);
+    font-weight: 450;
   }
 
   button:not(:disabled) {

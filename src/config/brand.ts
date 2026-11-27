@@ -20,7 +20,7 @@ function resolveClusterLabel(): string {
 export const BRAND = {
   name: 'KubeSight',
   subtitle: '轻量监控与排障台',
-  version: 'v1.0',
+  version: 'v1.1',
   clusterLabel: resolveClusterLabel(),
   defaultUserId: 'admin@kagent.dev',
   defaultAgentName: 'sre-orchestrator',

@@ -12,6 +12,7 @@ import { useState } from 'react';
 import type { ApprovalPayload } from '@/lib/kagentApi';
 import { extractResourceTarget, prettyFormatValue } from '@/lib/taskParser';
 import type { PendingApproval } from '@/types/kagent';
+import { ApprovalDiffPanel } from './ApprovalDiffPanel';
 
 interface ApprovalDockProps {
   approval: PendingApproval;
@@ -146,7 +147,7 @@ export function ApprovalDock({
 
         {/* Collapsible Details */}
         {!collapsed && (
-          <div className="max-h-60 space-y-2.5 overflow-y-auto px-3.5 py-3">
+          <div className="max-h-80 space-y-2.5 overflow-y-auto px-3.5 py-3">
             {approval.calls.map((call) => {
               const target = extractResourceTarget(call.name, call.args);
               const decision = perCallDecisions[call.id] ?? 'approve';
@@ -219,6 +220,8 @@ export function ApprovalDock({
                       );
                     })}
                   </div>
+
+                  <ApprovalDiffPanel call={call} defaultExpanded compact />
                 </div>
               );
             })}

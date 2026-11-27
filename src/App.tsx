@@ -12,11 +12,17 @@ import {
   streamA2AMessage,
   type ApprovalPayload,
 } from '@/lib/kagentApi';
+import {
+  detectNewAlertToasts,
+  detectNewApprovalToasts,
+  type LiveToastItem,
+} from '@/lib/liveNotifications';
 import { buildRouteHash, parseRouteFromHash } from '@/lib/routeHash';
 import {
   applyStreamEvent,
   deriveSessionTitle,
   extractAgentRef,
+  extractResourceTarget,
   findAgentById,
   makeCleanSessionTitle,
   parseSessionTasks,
@@ -43,6 +49,7 @@ import { ChatWorkspace } from './components/ChatWorkspace';
 import { ClusterResourcesPage } from './components/ClusterResourcesPage';
 import { CommandPalette } from './components/CommandPalette';
 import { FaultDrillModal } from './components/FaultDrillModal';
+import { LiveToastStack } from './components/LiveToastStack';
 import { ModelConfigModal } from './components/ModelConfigModal';
 import { OverviewPage } from './components/OverviewPage';
 import { SideNav, type NavTab } from './components/SideNav';
@@ -139,6 +146,12 @@ export function App() {
   const [loadingSubagent, setLoadingSubagent] = useState(false);
 
   const [sessionIndex, setSessionIndex] = useState<Record<string, SessionIndexEntry>>({});
+  const [liveToasts, setLiveToasts] = useState<LiveToastItem[]>([]);
+
+  const seenApprovalIdsRef = useRef<Set<string>>(new Set());
+  const baselineApprovalsDoneRef = useRef(false);
+  const seenAlertKeysRef = useRef<Set<string>>(new Set());
+  const baselineAlertsDoneRef = useRef(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const activeTabRef = useRef<NavTab>(initialRoute.tab);
@@ -903,6 +916,59 @@ export function App() {
     [telemetry.promAlerts],
   );
 
+  const handleDismissToast = useCallback((id: string) => {
+    setLiveToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Detect newly arrived pending approvals after baseline scan
+  useEffect(() => {
+    if (!initialIndexDone) return;
+    const snapshots = pendingInboxItems.map((item) => {
+      const firstCall = item.approval.calls[0];
+      const target = firstCall ? extractResourceTarget(firstCall.name, firstCall.args) : null;
+      const toolSummary = firstCall
+        ? target
+          ? `${firstCall.name} (${target})`
+          : firstCall.name
+        : '';
+      const approvalKey = `${item.approval.taskId}:${item.approval.calls.map((c) => c.id).join(',')}`;
+      return {
+        sessionId: item.session.id,
+        approvalKey,
+        title: getSessionTitle(item.session),
+        toolSummary,
+      };
+    });
+    const isBaseline = !baselineApprovalsDoneRef.current;
+    const { toasts, nextSeen } = detectNewApprovalToasts(
+      snapshots,
+      seenApprovalIdsRef.current,
+      isBaseline,
+    );
+    seenApprovalIdsRef.current = nextSeen;
+    baselineApprovalsDoneRef.current = true;
+    if (toasts.length > 0) {
+      setLiveToasts((prev) => [...prev, ...toasts].slice(-3));
+    }
+  }, [initialIndexDone, pendingInboxItems, getSessionTitle]);
+
+  // Detect newly firing non-noise Prometheus alerts after baseline telemetry load
+  useEffect(() => {
+    if (telemetry.fetchedAt === 0 || !telemetry.promAvailable) return;
+    const isBaseline = !baselineAlertsDoneRef.current;
+    const { toasts, nextSeen } = detectNewAlertToasts(
+      telemetry.promAlerts,
+      SYSTEM_NOISE_ALERTS,
+      seenAlertKeysRef.current,
+      isBaseline,
+    );
+    seenAlertKeysRef.current = nextSeen;
+    baselineAlertsDoneRef.current = true;
+    if (toasts.length > 0) {
+      setLiveToasts((prev) => [...prev, ...toasts].slice(-3));
+    }
+  }, [telemetry.fetchedAt, telemetry.promAvailable, telemetry.promAlerts]);
+
   const handleOpenHeadlamp = useCallback((path?: string) => {
     if (path) {
       setClusterDeepLink((cur) => ({ path, nonce: cur.nonce + 1 }));
@@ -1038,8 +1104,8 @@ export function App() {
           <ClusterResourcesPage
             deepLinkPath={clusterDeepLink.path}
             deepLinkNonce={clusterDeepLink.nonce}
-            onDiagnoseResource={(prompt, title) =>
-              void handleQuickDiagnose(BRAND.defaultAgentName, prompt, title)
+            onDiagnoseResource={(prompt, title, agentName) =>
+              void handleQuickDiagnose(agentName || BRAND.defaultAgentName, prompt, title)
             }
           />
         </div>
@@ -1104,6 +1170,17 @@ export function App() {
         onClose={() => {
           subagentReqIdRef.current++;
           setSubagentModalId(null);
+        }}
+      />
+
+      <LiveToastStack
+        toasts={liveToasts}
+        onDismiss={handleDismissToast}
+        onGoToApprovals={() => setActiveTab('approvals')}
+        onGoToOverview={() => setActiveTab('overview')}
+        onOpenSession={(sid) => {
+          const found = sessions.find((s) => s.id === sid);
+          if (found) handleOpenSession(found);
         }}
       />
     </div>
