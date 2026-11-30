@@ -30,6 +30,7 @@ data:
     MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", "65536"))
     ALERT_RATE_LIMIT_PER_MIN = int(os.getenv("ALERT_RATE_LIMIT_PER_MIN", "20"))
     DRILL_RATE_LIMIT_PER_MIN = int(os.getenv("DRILL_RATE_LIMIT_PER_MIN", "10"))
+    SUPPORTED_DRILL_ACTIONS = {"bad_image", "crash_loop", "reset"}
 
     K8S_API = "https://kubernetes.default.svc.cluster.local"
     SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -364,6 +365,8 @@ data:
                 "waitingReason": waiting_reason,
                 "restarts": restarts,
             })
+        # 异常优先：waitingReason/未就绪排最前，其次重启多排前（避免滚动更新时只看到旧健康 Pod）
+        pod_list.sort(key=lambda p: (0 if (p["waitingReason"] or not p["ready"]) else 1, -int(p["restarts"] or 0)))
         return {
             "ok": True,
             "namespace": DRILL_NS,
@@ -499,12 +502,23 @@ data:
 
             if path == "/drill/trigger":
                 drill_ip = (self.headers.get("X-Real-IP") or (self.client_address[0] if self.client_address else "unknown"))
-                if not _check_drill_rate_limit(drill_ip):
+                # 1) 参数校验前置，且不消耗限流额度；不支持的动作直接 400（不再 500）
+                action = ""
+                try:
+                    action = str((data or {}).get("action") or "").strip()
+                except Exception:
+                    action = ""
+                if action not in SUPPORTED_DRILL_ACTIONS:
+                    print(f"[DISPATCHER] drill trigger rejected invalid action={action!r}", flush=True)
+                    self._send_bytes(400, json.dumps({"ok": False, "error": "unsupported drill action: " + action}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                    return
+                # 2) reset 免除限流（保证任何时候都能一键还原）；其余动作才计限流
+                if action != "reset" and not _check_drill_rate_limit(drill_ip):
                     print(f"[DISPATCHER] drill trigger rate-limited ip={drill_ip}", flush=True)
                     self._send_bytes(429, b'{"error":"drill rate limit exceeded"}', "application/json; charset=utf-8")
                     return
+                # 3) 执行
                 try:
-                    action = str((data or {}).get("action") or "").strip()
                     result = trigger_drill(action)
                     print(f"[DISPATCHER] drill trigger action={action} ip={drill_ip}", flush=True)
                     self._send_bytes(200, json.dumps(result, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")

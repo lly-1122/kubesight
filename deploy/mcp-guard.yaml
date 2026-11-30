@@ -242,6 +242,93 @@ data:
         return cleaned[:keep_head] + notice + cleaned[len(cleaned) - keep_tail:]
 
 
+    def _parse_events(text: str):
+        """解析 k8s_get_events 输出为事件列表；JSON 数组/{"items":[...]} 或 kubectl 文本表；失败返回 None。"""
+        if not isinstance(text, str) or not text.strip():
+            return None
+        s = text.strip()
+        if s[0] in "[{":
+            try:
+                obj = json.loads(s)
+                items = obj if isinstance(obj, list) else (obj.get("items") if isinstance(obj, dict) else None)
+                if isinstance(items, list):
+                    events = []
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        meta = it.get("metadata") or {}
+                        inv = it.get("involvedObject") or {}
+                        events.append({
+                            "type": str(it.get("type") or ""),
+                            "reason": str(it.get("reason") or ""),
+                            "obj": (str(inv.get("kind") or "") + "/" + str(inv.get("name") or "")).strip("/") or str(meta.get("name") or ""),
+                            "name": str(meta.get("name") or ""),
+                            "message": str(it.get("message") or ""),
+                            "count": it.get("count") if isinstance(it.get("count"), int) else 1,
+                        })
+                    return events if events else None
+            except Exception:
+                pass
+        tp = re.compile(r"\b(Normal|Warning)\b\s+(\S+)\s+(\S+)")
+        events = []
+        for line in s.splitlines():
+            m = tp.search(line)
+            if not m:
+                continue
+            events.append({"type": m.group(1), "reason": m.group(2), "obj": m.group(3), "name": "", "message": line.strip(), "count": 1})
+        return events if events else None
+
+
+    def _fmt_event(e: dict, is_warning: bool) -> str:
+        tag = "WARN" if is_warning else "NORM"
+        cnt = e.get("count") or 1
+        base = f"[{tag}] {e.get('obj') or e.get('name') or '?'} · {e.get('reason') or '?'}"
+        try:
+            if int(cnt) > 1:
+                base += f" (x{cnt})"
+        except Exception:
+            pass
+        msg = (e.get("message") or "").strip().replace("\n", " ")
+        if msg and msg not in base:
+            base += " :: " + msg[:200]
+        return base
+
+
+    def summarize_events(text: str, max_chars: int):
+        """事件优先摘要：Warning/非 Normal 优先，按(对象+reason)去重保留最近一条+次数；剩余预算补 Normal；解析失败返回(None,None)。"""
+        events = _parse_events(text)
+        if not events:
+            return None, None
+        warn, norm, order_w, order_n = {}, {}, [], []
+        for e in events:
+            is_w = str(e.get("type", "")).lower() != "normal"
+            k = (e.get("obj") or "") + "|" + (e.get("reason") or "")
+            bucket = warn if is_w else norm
+            if k in bucket:
+                prev = bucket[k]
+                try:
+                    prev["count"] = max(int(prev.get("count") or 1), int(e.get("count") or 1))
+                except Exception:
+                    pass
+                if e.get("message"):
+                    prev["message"] = e["message"]  # 保留最近一条
+            else:
+                bucket[k] = e
+                (order_w if is_w else order_n).append(k)
+        all_lines = [_fmt_event(warn[k], True) for k in order_w] + [_fmt_event(norm[k], False) for k in order_n]
+        out, used = [], 0
+        for ln in all_lines:
+            if used + len(ln) + 1 > max_chars:
+                break
+            out.append(ln)
+            used += len(ln) + 1
+        body = "\n".join(out)
+        if len(out) < len(all_lines):
+            body += f"\n[事件摘要：共 {len(events)} 条，按对象+原因归并为 {len(all_lines)} 类（Warning {len(order_w)} / Normal {len(order_n)}），已保留 {len(out)} 类，其余超预算省略]"
+        meta = {"total": len(events), "warn_classes": len(order_w), "normal_classes": len(order_n), "kept": len(out)}
+        return body, meta
+
+
     def is_error_tool_result(rpc_obj: dict) -> bool:
         if not isinstance(rpc_obj, dict):
             return False
@@ -262,7 +349,7 @@ data:
         return False
 
 
-    def truncate_rpc_payload(rpc_obj: dict, limits: dict | None = None) -> tuple[dict, bool]:
+    def truncate_rpc_payload(rpc_obj: dict, limits: dict | None = None, tool_name: str = "") -> tuple[dict, bool]:
         if not isinstance(rpc_obj, dict):
             return rpc_obj, False
         res = rpc_obj.get("result")
@@ -301,13 +388,24 @@ data:
                     used += len(note)
                     continue
                 eff_max = max(200, min(per_item_max, remaining))
-                processed = truncate_text(
-                    orig,
-                    max_chars=eff_max,
-                    head_chars=min(lim["head_chars"], eff_max // 2),
-                    middle_budget=min(lim["middle_budget"], max(200, eff_max // 4)),
-                    tail_chars=min(lim["tail_chars"], eff_max // 2),
-                )
+                processed = None
+                if tool_name == "k8s_get_events" and len(orig) > eff_max:
+                    ev_body, ev_meta = summarize_events(orig, eff_max)
+                    if ev_body is not None:
+                        processed = ev_body
+                        print(
+                            f"[MCP-GUARD] events-summary total={ev_meta['total']} warn_classes={ev_meta['warn_classes']} "
+                            f"normal_classes={ev_meta['normal_classes']} kept={ev_meta['kept']} bytes={len(orig)}->{len(processed)}",
+                            flush=True,
+                        )
+                if processed is None:
+                    processed = truncate_text(
+                        orig,
+                        max_chars=eff_max,
+                        head_chars=min(lim["head_chars"], eff_max // 2),
+                        middle_budget=min(lim["middle_budget"], max(200, eff_max // 4)),
+                        tail_chars=min(lim["tail_chars"], eff_max // 2),
+                    )
                 if processed != orig:
                     cloned = dict(item)
                     cloned["text"] = processed
@@ -339,7 +437,7 @@ data:
         return out, True
 
 
-    def process_sse_body(raw_bytes: bytes, limits: dict | None = None, max_chars: int | None = None) -> tuple[bytes, bool, bool]:
+    def process_sse_body(raw_bytes: bytes, limits: dict | None = None, max_chars: int | None = None, tool_name: str = "") -> tuple[bytes, bool, bool]:
         if limits is None and max_chars is not None:
             limits = {
                 "max_output_chars": max_chars,
@@ -359,7 +457,7 @@ data:
                         obj = json.loads(payload_str)
                         if is_error_tool_result(obj):
                             had_error = True
-                        new_obj, ch = truncate_rpc_payload(obj, limits=limits)
+                        new_obj, ch = truncate_rpc_payload(obj, limits=limits, tool_name=tool_name)
                         if ch:
                             modified = True
                             ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
@@ -381,7 +479,7 @@ data:
         return "".join(out_lines).encode("utf-8"), had_error, True
 
 
-    def process_json_body(raw_bytes: bytes, limits: dict | None = None, max_chars: int | None = None) -> tuple[bytes, bool, bool]:
+    def process_json_body(raw_bytes: bytes, limits: dict | None = None, max_chars: int | None = None, tool_name: str = "") -> tuple[bytes, bool, bool]:
         if limits is None and max_chars is not None:
             limits = {
                 "max_output_chars": max_chars,
@@ -401,7 +499,7 @@ data:
                 return clipped, False, True
             return raw_bytes, False, False
         had_error = is_error_tool_result(obj)
-        new_obj, modified = truncate_rpc_payload(obj, limits=limits)
+        new_obj, modified = truncate_rpc_payload(obj, limits=limits, tool_name=tool_name)
         if not modified:
             return raw_bytes, had_error, False
         return json.dumps(new_obj, ensure_ascii=False).encode("utf-8"), had_error, True
@@ -831,9 +929,9 @@ data:
             trunc_limits = STATE.get_active_truncation_limits()
 
             if "text/event-stream" in ctype.lower():
-                new_body, had_err, truncated = process_sse_body(resp_body, limits=trunc_limits)
+                new_body, had_err, truncated = process_sse_body(resp_body, limits=trunc_limits, tool_name=tool_name)
             else:
-                new_body, had_err, truncated = process_json_body(resp_body, limits=trunc_limits)
+                new_body, had_err, truncated = process_json_body(resp_body, limits=trunc_limits, tool_name=tool_name)
 
             STATE.record_outcome(resp_sid, tool_name, family, had_err)
             if truncated or had_err:

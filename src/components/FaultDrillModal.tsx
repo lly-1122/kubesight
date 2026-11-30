@@ -91,6 +91,10 @@ export function FaultDrillModal({
     try {
       const res = await triggerDrillScenario(scenario);
       if (res.status) setStatus(res.status);
+      // 注入后延迟 ~1.5s 再补拉一次，避免注入瞬间新 Pod 尚未生成、面板读到旧健康态
+      window.setTimeout(() => {
+        void refreshStatus();
+      }, 1500);
 
       if (mode === 'instant') {
         const scenarioTitle =
@@ -233,7 +237,7 @@ export function FaultDrillModal({
                 <span>
                   就绪副本：<strong className="font-mono text-ink">{status.readyReplicas}/{status.replicas}</strong>
                 </span>
-                {status.pods.map((p) => (
+                {[...status.pods].sort((a, b) => Number(!!(b.waitingReason) || !b.ready) - Number(!!(a.waitingReason) || !a.ready)).map((p) => (
                   <span
                     key={p.name}
                     className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] ${

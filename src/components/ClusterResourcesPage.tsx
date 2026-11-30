@@ -1111,7 +1111,7 @@ export function ClusterResourcesPage({
         >
           <div className="flex h-full w-full max-w-[720px] flex-col border-l border-line bg-elevated shadow-2xl animate-fade-in">
             {/* Drawer Header */}
-            <div className="flex items-start justify-between gap-3 border-b border-line-subtle px-5 py-3.5">
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line-subtle px-5 py-3.5">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="rounded bg-chip px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-ink-2">
@@ -1153,7 +1153,7 @@ export function ClusterResourcesPage({
             </div>
 
             {/* Drawer Sub-Tabs */}
-            <div className="flex items-center gap-1 border-b border-line-subtle bg-well/50 px-5 py-2">
+            <div className="sticky top-0 z-10 flex shrink-0 items-center gap-1 border-b border-line-subtle bg-well px-5 py-2">
               <button
                 type="button"
                 onClick={() => setDrawerTab('overview')}

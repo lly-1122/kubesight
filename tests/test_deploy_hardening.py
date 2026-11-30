@@ -13,6 +13,7 @@
 内嵌代码会被抽取后 import；起服务用例会临时监听一个空闲端口，不访问外网。
 """
 
+import json
 import pathlib
 import socket
 import subprocess
@@ -139,6 +140,31 @@ class TestMcpGuardHardening(unittest.TestCase):
                 proc.kill()
             pathlib.Path(script).unlink(missing_ok=True)
 
+    def test_events_priority_summary_json(self):
+        long_msg = "boom " + ("x" * 300)
+        items = [
+            {"type": "Normal", "reason": "Pulled", "involvedObject": {"kind": "Pod", "name": "p1"}, "message": "pulled image", "count": 1},
+            {"type": "Warning", "reason": "Failed", "involvedObject": {"kind": "Pod", "name": "p1"}, "message": "fail v1", "count": 3},
+            {"type": "Warning", "reason": "Failed", "involvedObject": {"kind": "Pod", "name": "p1"}, "message": "fail latest " + long_msg, "count": 7},
+            {"type": "Warning", "reason": "BackOff", "involvedObject": {"kind": "Pod", "name": "p2"}, "message": "backoff", "count": 2},
+        ]
+        for i in range(40):
+            items.append({"type": "Normal", "reason": "Scheduled", "involvedObject": {"kind": "Pod", "name": "n%d" % i}, "message": "scheduled", "count": 1})
+        body, meta = MCP.summarize_events(json.dumps(items), 500)
+        self.assertIsNotNone(body)
+        self.assertIn("WARN", body)
+        self.assertIn("Failed", body)
+        self.assertIn("BackOff", body)
+        self.assertEqual(body.count("p1 · Failed"), 1)  # (对象+reason) 去重
+        self.assertIn("x7", body)  # 保留最大次数
+        self.assertEqual(meta["total"], len(items))
+        self.assertEqual(meta["warn_classes"], 2)
+
+    def test_events_summary_fallback_on_non_events(self):
+        body, meta = MCP.summarize_events("just plain text without any event structure", 500)
+        self.assertIsNone(body)
+        self.assertIsNone(meta)
+
 
 class TestAlertDispatcherHardening(unittest.TestCase):
     def test_backfill_field_sanitize(self):
@@ -160,6 +186,94 @@ class TestAlertDispatcherHardening(unittest.TestCase):
         self.assertTrue(all(allowed))
         self.assertFalse(blocked)
         self.assertTrue(DISP._check_drill_rate_limit("9.9.9.9"))  # 按 IP 独立
+
+    def test_get_drill_status_sorts_abnormal_first(self):
+        def fake_k8s(method, path, body_obj=None, content_type="application/json"):
+            if "/deployments/" in path:
+                return {"spec": {"template": {"spec": {"containers": [{"image": "nginx:drill-broken-tag-999"}]}}},
+                        "status": {"replicas": 2, "readyReplicas": 1, "unavailableReplicas": 1}}
+            return {"items": [
+                {"metadata": {"name": "demo-biz-old"}, "status": {"phase": "Running", "containerStatuses": [{"ready": True, "restartCount": 0}]}},
+                {"metadata": {"name": "demo-biz-new"}, "status": {"phase": "Pending", "containerStatuses": [{"ready": False, "restartCount": 3, "state": {"waiting": {"reason": "ImagePullBackOff"}}}]}},
+            ]}
+        orig = DISP.k8s_request
+        DISP.k8s_request = fake_k8s
+        try:
+            st = DISP.get_drill_status()
+        finally:
+            DISP.k8s_request = orig
+        self.assertEqual(st["pods"][0]["name"], "demo-biz-new")  # 异常 Pod 排最前
+        self.assertEqual(st["pods"][0]["waitingReason"], "ImagePullBackOff")
+        self.assertIn("drill-broken-tag-999", st["image"])
+
+
+class TestAlertDispatcherDrillHttp(unittest.TestCase):
+    """P2：drill 校验前置(400)不消耗限流、reset 免限流（真实起 dispatcher 服务）。"""
+
+    def test_drill_validation_400_and_reset_exempt(self):
+        port = 8000
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            probe.close()
+            self.skipTest("port 8000 busy")
+        probe.close()
+
+        code = _extract(DISP_YAML, "dispatcher.py")
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write(code)
+            script = f.name
+        proc = subprocess.Popen([sys.executable, script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        base = "http://127.0.0.1:%d" % port
+
+        def post(payload):
+            data = json.dumps(payload).encode()
+            req = urllib.request.Request(base + "/drill/trigger", data=data, method="POST", headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+            except Exception:
+                return "ERR"
+
+        try:
+            up = False
+            for _ in range(60):
+                try:
+                    with urllib.request.urlopen(base + "/", timeout=1) as r:
+                        if r.status == 200:
+                            up = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            self.assertTrue(up, "dispatcher 未能启动")
+
+            # a) 非法 action -> 400（不是 500/429），且不消耗限流额度
+            invalids = [post({"action": "noop"}) for _ in range(15)]
+            self.assertTrue(all(c == 400 for c in invalids), invalids)
+
+            # b) 合法动作仍可进入（说明非法请求没占用限流桶）；本地无 SA token -> k8s 失败 500，但不应是 429
+            first = post({"action": "bad_image"})
+            self.assertNotEqual(first, 429)
+
+            # c) 用合法动作耗尽限流（每次 500 但会计数），第 11 次应 429
+            for _ in range(9):
+                post({"action": "bad_image"})
+            over = post({"action": "bad_image"})
+            self.assertEqual(over, 429)
+
+            # d) reset 免除限流 -> 不应 429（本地 k8s 失败 -> 500）
+            reset = post({"action": "reset"})
+            self.assertNotEqual(reset, 429)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            pathlib.Path(script).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
