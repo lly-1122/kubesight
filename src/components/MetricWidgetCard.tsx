@@ -740,19 +740,7 @@ export function MetricWidgetCard({
               </button>
             </div>
           ) : widget.viz === 'stat' ? (
-            <div
-              className="flex flex-1 flex-col justify-center"
-              title={
-                [
-                  bottleneck?.subtitle,
-                  widget.threshold
-                    ? `黄≥${widget.threshold.warn ?? '-'} · 红≥${widget.threshold.crit ?? '-'}`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ') || undefined
-              }
-            >
+            <div className="flex flex-1 flex-col justify-between">
               <div className="flex items-center justify-between gap-2 py-0.5">
                 <div className="flex items-baseline gap-1.5">
                   <span
@@ -772,6 +760,29 @@ export function MetricWidgetCard({
                   >
                     {severityBadge.text}
                   </span>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-muted">
+                {bottleneck?.subtitle ? (
+                  <span
+                    className="truncate font-mono text-ink-2"
+                    title={bottleneck.subtitle}
+                  >
+                    {bottleneck.subtitle}
+                  </span>
+                ) : (
+                  <span className="truncate rounded bg-chip px-1.5 py-px font-mono">
+                    {scopeLabel}
+                  </span>
+                )}
+                {widget.threshold && (widget.threshold.warn !== undefined || widget.threshold.crit !== undefined) ? (
+                  <span className="shrink-0 font-mono tabular-nums">
+                    {widget.threshold.warn !== undefined ? `黄≥${widget.threshold.warn}` : ''}
+                    {widget.threshold.warn !== undefined && widget.threshold.crit !== undefined ? ' · ' : ''}
+                    {widget.threshold.crit !== undefined ? `红≥${widget.threshold.crit}` : ''}
+                  </span>
+                ) : (
+                  <span className="truncate">{widget.description || 'Prometheus 实时指标'}</span>
                 )}
               </div>
             </div>
@@ -860,7 +871,7 @@ export function MetricWidgetCard({
                     : Math.max(...result.topItems.map((x) => x.value), 1);
                 return result.topItems.map((item, idx) => {
                   const rowSev = evaluateThreshold(item.value, widget.threshold);
-                  const pct = item.value > 0 ? Math.max(4, Math.min(100, (item.value / maxVal) * 100)) : 0;
+                  const pct = Math.max(4, Math.min(100, (item.value / maxVal) * 100));
                   const barColor =
                     rowSev === 'crit'
                       ? 'bg-err'

@@ -1,26 +1,38 @@
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   Bell,
   Bot,
+  Boxes,
+  Check,
   CheckCircle2,
   ChevronDown,
+  CopyPlus,
+  Download,
   Flame,
+  FlaskConical,
   Gauge,
   Layers,
   LayoutGrid,
   Lock,
+  MessageSquarePlus,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Server,
+  ShieldAlert,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ResponsiveGridLayout, useContainerWidth, type Layout } from 'react-grid-layout';
 import {
+  BRAND,
   QUICK_DIAGNOSTICS,
   SYSTEM_NOISE_ALERTS,
   getAgentProfile,
@@ -169,7 +181,9 @@ export function OverviewPage({
   onQuickDiagnose,
   onAskAiPrefill,
   onOpenSession,
+  onGoToApprovals,
   onOpenHeadlamp,
+  onOpenFaultDrill,
 }: OverviewPageProps) {
   const [showSystemNoise, setShowSystemNoise] = useState(false);
   const [feedTab, setFeedTab] = useState<'alerts' | 'history'>('alerts');
@@ -189,7 +203,6 @@ export function OverviewPage({
   const [saveAsOpen, setSaveAsOpen] = useState(false);
   const [saveAsMode, setSaveAsMode] = useState<'clone' | 'blank'>('clone');
   const [saveAsName, setSaveAsName] = useState('');
-  const [actionsOpen, setActionsOpen] = useState(false);
   const [statusNotice, setStatusNotice] = useState<{
     tone: 'ok' | 'err';
     text: string;
@@ -1096,14 +1109,14 @@ export function OverviewPage({
                 />
               </div>
 
-              <div className="mt-2 flex items-center border-t border-line-subtle pt-2 text-[11px] tabular-nums">
+              <div className="mt-2 flex items-center justify-between border-t border-line-subtle pt-2 text-[11px] tabular-nums">
                 <button
                   type="button"
                   onClick={() => onOpenHeadlamp('/c/main/deployments')}
                   className="ks-tap text-muted transition-colors hover:text-ink"
                 >
                   Deployments:{' '}
-                  <strong className="font-semibold text-ink">
+                  <strong className="font-mono font-semibold text-ink">
                     {telemetry.deploymentsTotal !== null
                       ? `${Math.max(
                           0,
@@ -1113,6 +1126,15 @@ export function OverviewPage({
                   </strong>{' '}
                   可用
                 </button>
+                <span
+                  className={
+                    telemetry.restarts1h && telemetry.restarts1h > 0
+                      ? 'font-medium text-warn-ink'
+                      : 'text-muted'
+                  }
+                >
+                  近 1h 重启: {telemetry.restarts1h ?? '--'}
+                </span>
               </div>
             </div>
           </DashboardCardFrame>
@@ -1185,6 +1207,41 @@ export function OverviewPage({
                   </div>
                 )}
               </div>
+
+              <div className="mt-2 grid shrink-0 grid-cols-2 gap-2 border-t border-line-subtle pt-2 text-[11px]">
+                <div className="rounded-lg bg-well px-2.5 py-1.5 transition-colors hover:bg-chip">
+                  <div className="text-muted">业务告警</div>
+                  <div
+                    className={`mt-0.5 text-[13.5px] font-semibold tabular-nums ${
+                      businessFiringCount > 0 ? 'text-err-ink' : 'text-ok-ink'
+                    }`}
+                  >
+                    {telemetry.promAvailable
+                      ? businessFiringCount > 0
+                        ? `${businessFiringCount} 触发`
+                        : '0 正常'
+                      : '--'}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onGoToApprovals}
+                  className="ks-tap rounded-lg bg-well px-2.5 py-1.5 text-left transition-colors hover:bg-chip-hover"
+                >
+                  <div className="flex items-center justify-between text-muted">
+                    <span>待办审批</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </div>
+                  <div
+                    className={`mt-0.5 text-[13.5px] font-semibold tabular-nums ${
+                      pendingCount > 0 ? 'text-warn-ink' : 'text-ink'
+                    }`}
+                  >
+                    {pendingCount > 0 ? `${pendingCount} 待处理` : '0 已清零'}
+                  </div>
+                </button>
+              </div>
             </div>
           </DashboardCardFrame>
         </WidgetErrorBoundary>
@@ -1206,24 +1263,11 @@ export function OverviewPage({
             onRemove={() => handleRemoveWidget(id)}
             {...probeProps}
           >
-            <div className="flex flex-wrap items-center gap-3 px-1 pb-1 text-[12px]">
-              {[
-                { l: 'CPU', v: telemetry.cpuPercent },
-                { l: '内存', v: telemetry.memoryPercent },
-                { l: '磁盘', v: telemetry.diskPercent },
-              ].map((k) => (
-                <span key={k.l} className="inline-flex items-center gap-1 text-muted">
-                  {k.l}
-                  <strong className="font-semibold tabular-nums text-ink">
-                    {k.v === null || k.v === undefined ? '--' : `${k.v.toFixed(1)}%`}
-                  </strong>
-                </span>
-              ))}
-            </div>
             <InteractiveTrendChart
               embedded
               title={`CPU 与内存趋势 (${formatWindowLabel(timeWindow)})`}
               subtitle={trendSub}
+              fixedMaxY={100}
               refreshing={refreshing}
               formatValue={(v) => `${v.toFixed(1)}%`}
               peakOverlayA={nodeFilter === 'ALL' ? rangeSeries.cpuPeakSeries : undefined}
@@ -1327,54 +1371,6 @@ export function OverviewPage({
               </div>
             </div>
           </DashboardCardFrame>
-        </WidgetErrorBoundary>
-      );
-    }
-
-    if (id === 'builtin:health_strip') {
-      const cells = [
-        { label: '近1h重启', value: telemetry.restarts1h, unit: '次', warn: 1, crit: 5 },
-        { label: 'OOMKilled', value: telemetry.oomKilled, unit: '个', warn: 1, crit: 2 },
-        { label: '副本不达标', value: telemetry.deploymentsUnavailable, unit: '个', warn: 1, crit: 2 },
-        { label: '异常Pod', value: telemetry.podsAbnormal, unit: '个', warn: 1, crit: 2 },
-      ];
-      return (
-        <WidgetErrorBoundary title={title}>
-          <div className="flex h-full w-full items-center divide-x divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface">
-            {cells.map((c) => {
-              const v = c.value;
-              const tone =
-                v === null || v === undefined
-                  ? 'text-muted'
-                  : v >= c.crit
-                    ? 'text-err-ink'
-                    : v >= c.warn
-                      ? 'text-warn-ink'
-                      : 'text-ink-2';
-              const dot =
-                v === null || v === undefined
-                  ? 'bg-muted/50'
-                  : v >= c.crit
-                    ? 'bg-err'
-                    : v >= c.warn
-                      ? 'bg-warn'
-                      : 'bg-ok';
-              return (
-                <div
-                  key={c.label}
-                  className="flex h-full min-w-0 flex-1 items-center justify-center gap-2 px-3"
-                  title={`${c.label}：黄 ≥ ${c.warn} · 红 ≥ ${c.crit}（超过阈值柔和变色）`}
-                >
-                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
-                  <span className="truncate text-[13px] text-muted">{c.label}</span>
-                  <span className={`shrink-0 text-[16px] font-semibold tabular-nums ${tone}`}>
-                    {v === null || v === undefined ? '--' : v}
-                    <span className="ml-0.5 text-[11px] font-normal text-muted">{c.unit}</span>
-                  </span>
-                </div>
-              );
-            })}
-          </div>
         </WidgetErrorBoundary>
       );
     }
@@ -1621,14 +1617,142 @@ export function OverviewPage({
 
   return (
     <div className="flex-1">
-      <div className="w-full space-y-3.5 px-4 py-4 sm:px-6 sm:py-5">
-        {/* 单行控制栏：视图切换 + 新建 + 状态 ｜ 节点/命名空间筛选 + 时间 + ⋯ 菜单 */}
-        <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line-subtle bg-surface px-3 py-2 shadow-2xs">
+      <div className="mx-auto w-full max-w-[1480px] space-y-3.5 px-3.5 py-4 sm:px-5 sm:py-5">
+        {/* Top Cluster Status & Global Action Bar */}
+        <div className="relative flex flex-wrap items-center justify-between gap-3 overflow-hidden rounded-xl border border-line-subtle bg-surface px-3.5 py-2.5 shadow-2xs">
           {refreshing && (
             <div className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden bg-transparent">
               <div className="ks-refresh-bar h-full w-1/3 bg-gradient-to-r from-transparent via-chart-1 to-transparent" />
             </div>
           )}
+
+          <div className="flex flex-wrap items-center gap-2.5 text-[12px]">
+            <span className="inline-flex items-center gap-2 font-semibold text-ink">
+              <span className="relative flex h-2 w-2">
+                {telemetry.promAvailable && nodesHealthy && (
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60" />
+                )}
+                <span
+                  className={`relative inline-flex h-2 w-2 rounded-full ${
+                    !telemetry.promAvailable
+                      ? 'bg-warn'
+                      : nodesHealthy
+                        ? 'bg-ok'
+                        : 'bg-err'
+                  }`}
+                />
+              </span>
+              <span>集群实时监控</span>
+            </span>
+
+            <span className="h-3.5 w-px bg-line-subtle" />
+
+            <button
+              type="button"
+              onClick={() => onOpenHeadlamp('/c/main/nodes')}
+              title="查看节点详情"
+              className="ks-tap rounded-md px-1.5 py-0.5 font-mono text-[11.5px] text-ink-2 transition-colors hover:bg-chip hover:text-ink"
+            >
+              节点{' '}
+              <strong className="font-semibold text-ink">
+                {nodesKnown ? `${telemetry.nodesReady}/${telemetry.nodesTotal}` : '--'}
+              </strong>{' '}
+              Ready
+            </button>
+
+            {telemetry.nodeLoad1 !== null && (
+              <span className="hidden rounded bg-chip px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-ink-2 sm:inline">
+                Load1 {telemetry.nodeLoad1.toFixed(2)}
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={refreshing}
+              title="点击立即刷新 Prometheus 实时遥测与所有自定义卡片"
+              className="ks-tap inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-well/80 px-2 py-0.5 text-[11px] tabular-nums text-muted transition-colors hover:border-line-strong hover:bg-surface hover:text-ink disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${refreshing ? 'animate-spin text-chart-1' : ''}`}
+              />
+              <span>
+                {refreshing ? '正在同步遥测...' : formatSyncAge(telemetry.fetchedAt, nowTick)}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Time Window Selector */}
+            <div
+              role="group"
+              aria-label="趋势时间范围"
+              className="inline-flex items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]"
+            >
+              {timeOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onChangeTimeWindow(opt.value)}
+                  className={`ks-tap rounded-md px-2.5 py-1 font-mono font-medium ${
+                    timeWindow === opt.value
+                      ? 'bg-surface text-ink shadow-2xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenFaultDrill}
+              title="注入安全演练故障，验证 AI 自动排查与人工审批回滚全流程"
+              className="ks-tap hidden items-center gap-1.5 rounded-lg border border-warn-line bg-warn-soft/75 px-2.5 py-1.5 text-[12px] font-medium text-warn-ink hover:bg-warn-soft md:inline-flex"
+            >
+              <FlaskConical className="h-3.5 w-3.5" />
+              <span>故障演练</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenHeadlamp('/c/main/workloads')}
+              className="ks-tap hidden items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-2 hover:border-line-strong hover:text-ink sm:inline-flex"
+            >
+              <Boxes className="h-3.5 w-3.5 text-chart-1" />
+              <span>资源控制台</span>
+            </button>
+
+            {pendingCount > 0 && (
+              <button
+                type="button"
+                onClick={onGoToApprovals}
+                className="ks-tap inline-flex items-center gap-1.5 rounded-lg border border-warn-line bg-warn-soft px-2.5 py-1.5 text-[12px] font-medium text-warn-ink"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                <span className="tabular-nums">{pendingCount} 待审批</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                const target =
+                  agents.find((a) => extractAgentRef(a).name === BRAND.defaultAgentName) ||
+                  agents[0];
+                if (target) onOpenAgentChat(target);
+              }}
+              className="ks-tap inline-flex items-center gap-1.5 rounded-lg bg-cta px-3 py-1.5 text-[12px] font-semibold text-cta-fg hover:bg-cta-hover"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5" />
+              <span>排障对话</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Custom Dashboard View Switcher, Namespace Filter & Edit Mode Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-line-subtle bg-surface/85 px-3 py-2">
           {/* Left: View Switcher + Save-As / New Custom View */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div
@@ -1665,46 +1789,26 @@ export function OverviewPage({
                 setSaveAsName(`${activeView.name} (副本)`);
                 setSaveAsOpen(true);
               }}
-              title="另存为或新建自定义仪表盘视图"
-              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-strong bg-well px-2.5 text-[11.5px] font-semibold text-ink-2 hover:bg-surface hover:text-ink"
+              title="基于当前视图另存为或新建自定义视图"
+              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2 text-[11.5px] font-medium text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
             >
-              <Plus className="h-3.5 w-3.5" />
-              <span>新建</span>
+              <CopyPlus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">另存 / 新建</span>
             </button>
 
-            <span className="mx-0.5 hidden h-3.5 w-px bg-line-subtle sm:inline" />
-
-            <span className="hidden items-center gap-1.5 text-[11.5px] text-muted sm:inline-flex">
-              <span className="relative flex h-2 w-2">
-                {telemetry.promAvailable && nodesHealthy && (
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60" />
-                )}
-                <span
-                  className={`relative inline-flex h-2 w-2 rounded-full ${
-                    !telemetry.promAvailable ? 'bg-warn' : nodesHealthy ? 'bg-ok' : 'bg-err'
-                  }`}
-                />
-              </span>
-              <span className="font-medium tabular-nums text-ink-2">
-                {nodesKnown ? `${telemetry.nodesReady}/${telemetry.nodesTotal} Ready` : '-- Ready'}
-              </span>
-              {telemetry.nodeLoad1 !== null && (
-                <span className="tabular-nums">· Load {telemetry.nodeLoad1.toFixed(2)}</span>
-              )}
+            {!activeView.builtin && (
               <button
                 type="button"
-                onClick={onRefresh}
-                disabled={refreshing}
-                title="立即刷新 Prometheus 实时遥测"
-                className="ks-tap inline-flex items-center gap-1 tabular-nums hover:text-ink disabled:opacity-60"
+                onClick={handleDeleteActiveView}
+                title={`删除自定义视图「${activeView.name}」`}
+                className="ks-tap inline-flex h-7 w-7 items-center justify-center rounded-lg border border-line-subtle bg-well text-muted hover:border-err-line hover:bg-err-soft hover:text-err-ink"
               >
-                <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
-                {refreshing ? '同步中…' : formatSyncAge(telemetry.fetchedAt, nowTick)}
+                <Trash2 className="h-3.5 w-3.5" />
               </button>
-            </span>
+            )}
           </div>
 
-          {/* Right: Node Filter + Namespace Filter + Time Window + ⋯ Menu */}
+          {/* Right: Node Filter + Namespace Filter + Import/Export + Edit Mode Toggle */}
           <div className="flex flex-wrap items-center gap-2">
             {/* Global Searchable Node Filter */}
             <div ref={nodeMenuRef} className="relative">
@@ -1833,113 +1937,25 @@ export function OverviewPage({
               onChange={handleImportJsonFile}
             />
 
-            <div
-              role="group"
-              aria-label="趋势时间范围"
-              className="inline-flex items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]"
+            <button
+              type="button"
+              onClick={handleExportJson}
+              title="导出当前仪表盘视图与自定义卡片配置 (JSON)"
+              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2 text-[11.5px] text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
             >
-              {timeOptions.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onChangeTimeWindow(opt.value)}
-                  className={`ks-tap rounded-md px-2.5 py-1 font-medium ${
-                    timeWindow === opt.value
-                      ? 'bg-surface text-ink shadow-2xs'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">导出</span>
+            </button>
 
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setActionsOpen((v) => !v)}
-                title="更多操作（自定义布局 / 导出 / 导入 / 恢复默认）"
-                aria-label="更多仪表盘操作"
-                className="ks-tap inline-flex h-7 w-7 items-center justify-center rounded-lg border border-line-subtle bg-well text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
-              >
-                <span className="text-[15px] leading-none">⋯</span>
-              </button>
-              {actionsOpen && (
-                <>
-                  <div className="fixed inset-0 z-30" onClick={() => setActionsOpen(false)} />
-                  <div className="ks-modal-panel absolute right-0 top-9 z-40 w-[190px] overflow-hidden rounded-xl border border-line bg-elevated p-1 text-[12px] shadow-lg">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleExportJson();
-                        setActionsOpen(false);
-                      }}
-                      className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-ink-2 hover:bg-chip hover:text-ink"
-                    >
-                      导出配置
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        importFileRef.current?.click();
-                        setActionsOpen(false);
-                      }}
-                      className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-ink-2 hover:bg-chip hover:text-ink"
-                    >
-                      导入配置
-                    </button>
-                    <div className="my-1 h-px bg-line-subtle" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        enterEditMode(!editMode);
-                        setActionsOpen(false);
-                      }}
-                      className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-ink-2 hover:bg-chip hover:text-ink"
-                    >
-                      {editMode ? '完成编辑' : '自定义布局'}
-                    </button>
-                    {editMode && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingCustomWidget(null);
-                            setLibraryOpen(true);
-                            setActionsOpen(false);
-                          }}
-                          className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-ink-2 hover:bg-chip hover:text-ink"
-                        >
-                          添加卡片
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            handleResetActiveView();
-                            setActionsOpen(false);
-                          }}
-                          className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-ink-2 hover:bg-chip hover:text-ink"
-                        >
-                          恢复默认布局
-                        </button>
-                      </>
-                    )}
-                    {!activeView.builtin && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleDeleteActiveView();
-                          setActionsOpen(false);
-                        }}
-                        className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-err-ink hover:bg-err-soft"
-                      >
-                        删除当前视图
-                      </button>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => importFileRef.current?.click()}
+              title="导入仪表盘配置 JSON"
+              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2 text-[11.5px] text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">导入</span>
+            </button>
 
             {editMode && (
               <>
@@ -1967,6 +1983,27 @@ export function OverviewPage({
               </>
             )}
 
+            <button
+              type="button"
+              onClick={() => enterEditMode(!editMode)}
+              className={`ks-tap inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                editMode
+                  ? 'border-ok-line bg-ok-soft text-ok-ink'
+                  : 'border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink'
+              }`}
+            >
+              {editMode ? (
+                <>
+                  <Check className="h-3.5 w-3.5" />
+                  <span>完成编辑</span>
+                </>
+              ) : (
+                <>
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>自定义布局</span>
+                </>
+              )}
+            </button>
           </div>
         </div>
 

@@ -80,7 +80,6 @@ const EMPTY_TELEMETRY: ClusterTelemetry = {
   podsRunning: null,
   podsAbnormal: null,
   restarts1h: null,
-  oomKilled: null,
   namespacesCount: null,
   deploymentsTotal: null,
   deploymentsUnavailable: null,
