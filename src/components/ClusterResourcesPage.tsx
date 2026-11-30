@@ -806,7 +806,7 @@ export function ClusterResourcesPage({
         <div className="mx-auto flex max-w-[1480px] flex-col gap-2">
           <div className="flex flex-col gap-2">
             {/* Row 1: 资源切换栏（全宽，无横向滚动；极窄屏自然换行） */}
-            <div className="flex w-full flex-wrap items-center gap-0.5 rounded-lg border border-line-subtle bg-well p-0.5">
+            <div className="flex w-full flex-wrap items-center gap-0 rounded-lg border border-line-subtle bg-well p-0.5">
               {groupedTabs.map((grp, gi) => (
                 <Fragment key={gi}>
                 {gi > 0 && <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-line-subtle" />}
@@ -822,15 +822,15 @@ export function ClusterResourcesPage({
                       setSubTab(t.id);
                       if (t.id !== 'pods') setPodStatusFilter('all');
                     }}
-                    className={`ks-tap inline-flex min-h-9 shrink-0 items-center gap-0.5 rounded-lg border px-2 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
+                    className={`ks-tap inline-flex h-10 shrink-0 items-center gap-0.5 rounded-lg border px-1.5 text-sm font-medium whitespace-nowrap transition-colors min-[1400px]:px-3 min-[1400px]:gap-1 ${
                       active
-                        ? 'border-line-strong bg-surface text-ink shadow-2xs'
-                        : 'border-transparent text-muted hover:bg-chip hover:text-ink'
+                        ? 'border-line-strong bg-elevated font-semibold text-ink shadow-2xs'
+                        : 'border-transparent text-ink-2 hover:bg-chip hover:text-ink'
                     }`}
                   >
-                    <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-chart-1' : 'text-muted'}`} />
+                    <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-chart-1' : 'text-ink-2'}`} />
                     <span>{t.label}</span>
-                    <span className="rounded bg-chip px-1 py-px font-mono text-[10px] tabular-nums text-muted">
+                    <span className={`rounded px-1 py-0.5 font-mono text-xs font-medium tabular-nums ${active ? 'bg-chip-active text-ink' : 'bg-chip text-ink-2'}`}>
                       {t.count}
                     </span>
                     {t.warnCount !== undefined && t.warnCount > 0 && (
@@ -851,7 +851,7 @@ export function ClusterResourcesPage({
                   aria-label="筛选命名空间"
                   value={namespaceFilter}
                   onChange={(e) => setNamespaceFilter(e.target.value)}
-                  className="h-8 rounded-lg border border-line bg-surface px-2.5 font-mono text-[11.5px] text-ink focus:border-line-strong focus:outline-none"
+                  className="h-10 rounded-lg border border-line-strong bg-surface px-3 font-mono text-sm text-ink focus:border-chart-1 focus:outline-none"
                 >
                   <option value="ALL">全部命名空间 ({snapshot.namespaces.length})</option>
                   {snapshot.namespaces.map((ns) => (
@@ -863,13 +863,13 @@ export function ClusterResourcesPage({
               )}
 
               <div className="relative min-w-0 max-w-[420px] flex-1">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="筛选名称、镜像、键名或原因…"
-                  className="h-8 w-full rounded-lg border border-line bg-surface pl-8 pr-7 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none"
+                  className="h-10 w-full rounded-lg border border-line-strong bg-surface pl-9 pr-8 text-sm text-ink placeholder:text-ink-2 focus:border-chart-1 focus:outline-none"
                 />
                 {search && (
                   <button
@@ -890,7 +890,7 @@ export function ClusterResourcesPage({
                   type="button"
                   onClick={() => setPodStatusFilter('all')}
                   title="点击清除状态筛选，查看全部 Pod"
-                  className={`ks-tap inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                  className={`ks-tap inline-flex h-10 items-center gap-1 rounded-lg border px-3 text-sm font-medium transition-colors ${
                     podStatusFilter === 'running'
                       ? 'border-ok-line bg-ok-soft text-ok-ink'
                       : 'border-line-strong bg-chip text-ink'
@@ -911,7 +911,7 @@ export function ClusterResourcesPage({
                       return next;
                     })
                   }
-                  className={`ks-tap h-8 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
+                  className={`ks-tap h-10 rounded-lg border px-3 text-sm font-medium transition-colors ${
                     onlyAbnormal
                       ? 'border-warn-line bg-warn-soft text-warn-ink'
                       : 'border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink'
@@ -922,13 +922,13 @@ export function ClusterResourcesPage({
               )}
 
               {subTab === 'events' && (
-                <div className="inline-flex h-8 items-center rounded-lg border border-line bg-surface p-0.5 text-[11.5px]">
+                <div className="inline-flex h-10 items-center rounded-lg border border-line-strong bg-surface p-0.5 text-sm">
                   {(['live', '24h', '7d'] as const).map((m) => (
                     <button
                       key={m}
                       type="button"
                       onClick={() => setEventsMode(m)}
-                      className={`ks-tap rounded-md px-2.5 py-1 font-medium transition-colors ${
+                      className={`ks-tap rounded-md px-3 py-1.5 font-medium transition-colors ${
                         eventsMode === m ? 'bg-cta text-cta-fg' : 'text-ink-2 hover:text-ink'
                       }`}
                     >
@@ -943,9 +943,9 @@ export function ClusterResourcesPage({
                 onClick={handleManualRefresh}
                 disabled={refreshing}
                 title="立即刷新集群资源列表"
-                className="ks-tap inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-50"
+                className="ks-tap inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line-strong bg-surface text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-50"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
+                <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
               </button>
               </div>
             </div>

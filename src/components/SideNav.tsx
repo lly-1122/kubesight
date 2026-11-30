@@ -211,7 +211,7 @@ export function SideNav({
               setMobileOpen(false);
               onOpenCommandPalette();
             }}
-            className="ks-tap group flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface px-2.5 text-[12px] text-muted transition-colors hover:border-line-strong hover:text-ink"
+            className="ks-tap group flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface px-2.5 text-sm text-muted transition-colors hover:border-line-strong hover:text-ink"
           >
             <span className="flex min-w-0 items-center gap-2 truncate">
               <Search className="h-3.5 w-3.5 shrink-0 text-muted transition-colors group-hover:text-ink" />
@@ -241,7 +241,7 @@ export function SideNav({
                 onClick={() => handleSelectNav(item.id)}
                 className={`ks-tap group relative flex w-full items-center ${
                   isCompact ? 'justify-center px-0 py-2' : 'justify-between px-2.5 py-2'
-                } rounded-lg text-[12.5px] font-medium transition-colors ${
+                } rounded-lg text-sm font-medium transition-colors ${
                   isActive
                     ? 'bg-surface text-ink shadow-2xs ring-1 ring-inset ring-line'
                     : 'text-ink-2 hover:bg-chip hover:text-ink'

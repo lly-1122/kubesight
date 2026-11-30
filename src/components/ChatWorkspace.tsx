@@ -62,6 +62,8 @@ import {
   type SessionArchiveState,
 } from '@/lib/sessionArchive';
 import { resourceTargetToHeadlampPath } from '@/lib/headlampLink';
+import { classifySession } from '@/lib/sessionCategory';
+import { formatSessionDisplay } from '@/lib/sessionTitleFormat';
 import type { ApprovalPayload } from '@/lib/kagentApi';
 import {
   extractAgentRef,
@@ -158,6 +160,7 @@ export function ChatWorkspace({
   const [switchingGuardMode, setSwitchingGuardMode] = useState(false);
   const [guardModeError, setGuardModeError] = useState<string | null>(null);
   const [sessionScope, setSessionScope] = useState<'active' | 'archived'>('active');
+  const [sessionCategory, setSessionCategory] = useState<'qa' | 'alert'>('qa');
   const [archiveState, setArchiveState] = useState<SessionArchiveState>(() => loadArchiveState());
   const [archivePolicyOpen, setArchivePolicyOpen] = useState(false);
   const [archiveFeedback, setArchiveFeedback] = useState<string | null>(null);
@@ -343,6 +346,37 @@ export function ChatWorkspace({
     return partitionSessions(visibleBase, archiveState, pendingSessionIds, archiveNowMs);
   }, [sessions, showSubagentSessions, activeSession?.id, archiveState, pendingSessionIds, archiveNowMs]);
 
+  // 告警会话判定（复用统一分类函数，见 src/lib/sessionCategory）
+  const isAlertSession = (s: Session) => classifySession(s, getSessionTitle) === 'alert';
+
+  const qaCount = useMemo(() => {
+    const list =
+      sessionScope === 'active'
+        ? partitionedSessions.active
+        : partitionedSessions.archived.map((x) => x.session);
+    return list.filter((s) => !isAlertSession(s)).length;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionScope, partitionedSessions]);
+
+  const alertCount = useMemo(() => {
+    const list =
+      sessionScope === 'active'
+        ? partitionedSessions.active
+        : partitionedSessions.archived.map((x) => x.session);
+    return list.filter((s) => isAlertSession(s)).length;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionScope, partitionedSessions]);
+
+  // 外部跳转 / 切换会话打开另一分类的会话时，自动切到其所属分类，避免当前会话“消失”；新建对话回问答
+  useEffect(() => {
+    if (!activeSession) {
+      setSessionCategory('qa');
+      return;
+    }
+    setSessionCategory(classifySession(activeSession, getSessionTitle) === 'alert' ? 'alert' : 'qa');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSession?.id]);
+
   const activeSessionArchiveReason = useMemo(() => {
     if (!activeSession) return null;
     return getArchiveReason(activeSession, archiveState, pendingSessionIds, archiveNowMs);
@@ -351,6 +385,7 @@ export function ChatWorkspace({
   const groupedSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = partitionedSessions.active.filter((s) => {
+      if (isAlertSession(s) !== (sessionCategory === 'alert')) return false;
       if (!q) return true;
       return (
         getSessionTitle(s).toLowerCase().includes(q) ||
@@ -369,11 +404,12 @@ export function ChatWorkspace({
       }
     }
     return { today, earlier };
-  }, [partitionedSessions, searchQuery, getSessionTitle, todayStartMs]);
+  }, [partitionedSessions, searchQuery, getSessionTitle, todayStartMs, sessionCategory]);
 
   const groupedArchivedSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = partitionedSessions.archived.filter(({ session }) => {
+      if (isAlertSession(session) !== (sessionCategory === 'alert')) return false;
       if (!q) return true;
       return (
         getSessionTitle(session).toLowerCase().includes(q) ||
@@ -381,7 +417,7 @@ export function ChatWorkspace({
       );
     });
     return groupArchivedByMonth(filtered);
-  }, [partitionedSessions, searchQuery, getSessionTitle]);
+  }, [partitionedSessions, searchQuery, getSessionTitle, sessionCategory]);
 
   const handleExportArchiveMarkdown = () => {
     const md = buildArchiveIndexMarkdown(partitionedSessions.archived, getSessionTitle);
@@ -552,7 +588,7 @@ export function ChatWorkspace({
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="text-[12.5px] font-medium">{prof.displayName}</div>
+                    <div className="text-[13px] font-medium">{prof.displayName}</div>
                     <div className="truncate font-mono text-[10.5px] text-muted">
                       {ref.name}
                     </div>
@@ -570,9 +606,10 @@ export function ChatWorkspace({
           type="button"
           onClick={() => {
             setScrolledAwaySessionId(null);
+            setSessionCategory('qa');
             onNewChat();
           }}
-          className="ks-tap mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-cta px-3 py-1.5 text-[12.5px] font-semibold text-cta-fg hover:bg-cta-hover"
+          className="ks-tap mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-cta px-3 py-1.5 text-sm font-semibold text-cta-fg hover:bg-cta-hover"
         >
           <Plus className="h-3.5 w-3.5 stroke-[2.2]" />
           <span>新建排障对话</span>
@@ -582,37 +619,45 @@ export function ChatWorkspace({
       {/* Active / Archive Vault Switcher + Policy + Search */}
       <div className="space-y-2 px-3 pt-2.5 pb-1.5">
         <div className="flex items-center gap-1">
-          <div className="grid flex-1 grid-cols-2 rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]">
+          <div data-testid="session-cat-toggle" className="grid flex-1 grid-cols-2 rounded-lg border border-line-subtle bg-well p-0.5 text-[13px]">
             <button
               type="button"
-              onClick={() => setSessionScope('active')}
+              onClick={() => setSessionCategory('qa')}
               className={`ks-tap inline-flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
-                sessionScope === 'active'
-                  ? 'bg-surface text-ink shadow-2xs'
-                  : 'text-muted hover:text-ink'
+                sessionCategory === 'qa' ? 'bg-surface text-ink shadow-2xs' : 'text-ink-2 hover:text-ink'
               }`}
             >
-              <span>活跃</span>
-              <span className="font-mono text-[10px] opacity-75">
-                {partitionedSessions.active.length}
-              </span>
+              <span>问答</span>
+              <span className="font-mono text-[10.5px] tabular-nums opacity-70">{qaCount}</span>
             </button>
             <button
               type="button"
-              onClick={() => setSessionScope('archived')}
+              onClick={() => setSessionCategory('alert')}
               className={`ks-tap inline-flex items-center justify-center gap-1 rounded-md py-1 font-medium transition-colors ${
-                sessionScope === 'archived'
-                  ? 'bg-surface text-ink shadow-2xs'
-                  : 'text-muted hover:text-ink'
+                sessionCategory === 'alert' ? 'bg-surface text-ink shadow-2xs' : 'text-ink-2 hover:text-ink'
               }`}
             >
-              <Archive className="h-3 w-3" />
-              <span>归档库</span>
-              <span className="font-mono text-[10px] opacity-75">
-                {partitionedSessions.archived.length}
-              </span>
+              <span>告警</span>
+              <span className="font-mono text-[10.5px] tabular-nums opacity-70">{alertCount}</span>
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setArchivePolicyOpen(false);
+              setSessionScope((v) => (v === 'active' ? 'archived' : 'active'));
+            }}
+            title={sessionScope === 'archived' ? '正在查看：已归档（点击返回活跃）' : '查看已归档会话'}
+            className={`ks-tap inline-flex h-[30px] shrink-0 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition-colors ${
+              sessionScope === 'archived'
+                ? 'border-line-strong bg-chip-active text-ink shadow-2xs'
+                : 'border-line-subtle bg-well text-muted hover:border-line-strong hover:text-ink'
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5" />
+            <span className="font-mono tabular-nums">{partitionedSessions.archived.length}</span>
+          </button>
 
           <button
             type="button"
@@ -687,8 +732,16 @@ export function ChatWorkspace({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={sessionScope === 'archived' ? '搜索归档会话...' : '筛选活跃会话...'}
-            className="w-full bg-transparent text-[12px] text-ink placeholder:text-muted focus:outline-none"
+            placeholder={
+              sessionScope === 'archived'
+                ? sessionCategory === 'alert'
+                  ? '搜索归档告警…'
+                  : '搜索归档问答…'
+                : sessionCategory === 'alert'
+                  ? '筛选告警分析…'
+                  : '筛选问答会话…'
+            }
+            className="w-full bg-transparent text-sm text-ink placeholder:text-muted focus:outline-none"
           />
           {searchQuery && (
             <button
@@ -701,13 +754,29 @@ export function ChatWorkspace({
           )}
         </div>
 
+        {sessionScope === 'archived' && (
+          <div className="flex items-center justify-between rounded-md border border-line-subtle bg-well/60 px-2 py-1 text-[10.5px] text-muted">
+            <span className="inline-flex items-center gap-1">
+              <Archive className="h-3 w-3" />
+              正在查看已归档会话
+            </span>
+            <button
+              type="button"
+              onClick={() => setSessionScope('active')}
+              className="font-medium text-ink-2 transition-colors hover:text-ink"
+            >
+              返回活跃
+            </button>
+          </div>
+        )}
+
         {subagentSessionCount > 0 && (
           <button
             type="button"
             onClick={() => setShowSubagentSessions((v) => !v)}
-            className="flex w-full items-center justify-between rounded-md px-2 py-1 text-[11px] text-muted transition-colors hover:bg-chip hover:text-ink-2"
+            className="flex w-full items-center justify-between rounded px-1.5 py-0.5 text-[10.5px] text-muted transition-colors hover:bg-chip hover:text-ink-2"
           >
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1">
               <Layers className="h-3 w-3" />
               <span>子智能体内部任务 ({subagentSessionCount})</span>
             </span>
@@ -736,18 +805,15 @@ export function ChatWorkspace({
                         const isPending = pendingSessionIds.has(sess.id);
                         const isSubagent = sess.source === 'agent';
                         const title = getSessionTitle(sess);
-                        const isAlert =
-                          !isSubagent &&
-                          (sess.name.includes('Prometheus') ||
-                            sess.name.includes('告警') ||
-                            title.startsWith('告警'));
+                        const isAlert = isAlertSession(sess);
+                        const disp = formatSessionDisplay(title);
                         const isEditing = editingSessionId === sess.id;
                         const isConfirmingDelete = confirmDeleteId === sess.id;
 
                         return (
                           <div
                             key={sess.id}
-                            className={`group relative flex items-center rounded-lg px-2 py-2 transition-colors ${
+                            className={`group relative flex items-center rounded-lg px-2.5 py-2.5 transition-colors ${
                               isActive
                                 ? 'bg-surface text-ink shadow-2xs ring-1 ring-inset ring-line-subtle'
                                 : 'text-ink-2 hover:bg-chip hover:text-ink'
@@ -779,28 +845,30 @@ export function ChatWorkspace({
                                 className="flex min-w-0 flex-1 flex-col text-left"
                               >
                                 <div className="flex items-center gap-1.5">
+                                  {isAlert && (
+                                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-err/60" />
+                                  )}
                                   {isPending && (
                                     <span
                                       title="有待审批操作"
                                       className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn"
                                     />
                                   )}
-                                  <span className="truncate text-[12.5px] font-medium">
-                                    {title}
+                                  <span className="min-w-0 truncate text-sm font-medium text-ink">
+                                    {disp.primary}
                                   </span>
                                 </div>
-                                <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
+                                <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted tabular-nums">
                                   <span>{formatRelativeTime(sess.updated_at)}</span>
-                                  {isSubagent && (
-                                    <span className="rounded bg-chip px-1 text-[9.5px] text-muted">
-                                      子任务
-                                    </span>
-                                  )}
-                                  {isAlert && (
-                                    <span className="rounded bg-err-soft px-1 text-[9.5px] text-err-ink">
-                                      告警
-                                    </span>
-                                  )}
+                                  {sessionCategory === 'alert'
+                                    ? disp.namespace
+                                      ? <span className="truncate">· {disp.namespace}</span>
+                                      : null
+                                    : isSubagent && (
+                                        <span className="rounded bg-chip px-1 text-[9.5px] text-muted">
+                                          子任务
+                                        </span>
+                                      )}
                                   {isPending && (
                                     <span className="rounded bg-warn-soft px-1 text-[9.5px] text-warn-ink">
                                       待审批
@@ -877,24 +945,6 @@ export function ChatWorkspace({
           </>
         ) : (
           <>
-            <div className="flex items-center justify-between rounded-lg border border-line-subtle bg-well/70 px-2.5 py-1.5 text-[10.5px] text-muted">
-              <span>
-                {archiveState.autoArchiveDays > 0
-                  ? `定期策略：超 ${archiveState.autoArchiveDays} 天自动归档`
-                  : '定期策略：仅手动归档'}
-              </span>
-              {partitionedSessions.archived.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleExportArchiveMarkdown}
-                  className="inline-flex items-center gap-1 font-medium text-ink-2 hover:text-ink"
-                >
-                  <Download className="h-3 w-3" />
-                  <span>导出索引</span>
-                </button>
-              )}
-            </div>
-
             {groupedArchivedSessions.map((monthGrp) => (
               <div key={monthGrp.monthKey}>
                 <div className="px-2 pb-1 text-[10.5px] font-medium text-muted">
@@ -924,7 +974,7 @@ export function ChatWorkspace({
                           }}
                           className="flex min-w-0 flex-1 flex-col text-left"
                         >
-                          <span className="truncate text-[12.5px] font-medium">{title}</span>
+                          <span className="truncate text-sm font-medium">{title}</span>
                           <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
                             <span>{formatRelativeTime(sess.updated_at)}</span>
                             <span className="rounded bg-chip px-1 text-[9.5px] text-muted">
@@ -1235,7 +1285,7 @@ export function ChatWorkspace({
             className="fixed inset-0 top-12 z-20 bg-black/45 backdrop-blur-[2px] md:hidden"
             onClick={() => setSidebarOpen(false)}
           />
-          <aside className="fixed bottom-0 left-0 top-12 z-30 flex w-[256px] shrink-0 flex-col border-r border-line-subtle bg-sidebar/75 md:static md:z-auto">
+          <aside className="fixed bottom-0 left-0 top-12 z-30 flex w-[272px] shrink-0 flex-col border-r border-line-subtle bg-sidebar/75 md:static md:z-auto">
             {sidebarContent}
           </aside>
         </>
@@ -1373,13 +1423,13 @@ export function ChatWorkspace({
                   </p>
 
                   <div className="mt-5 space-y-2">
-                    <div className="text-[11px] font-medium text-muted">推荐指令</div>
+                    <div className="text-[13px] font-medium text-muted">推荐指令</div>
                     {currentProfile.suggestedPrompts.map((p) => (
                       <button
                         key={p}
                         type="button"
                         onClick={() => void onSendMessage(p)}
-                        className="ks-card-interactive flex w-full items-center justify-between gap-3 rounded-xl px-4 py-3 text-left text-[13px] text-ink"
+                        className="ks-card-interactive flex w-full items-center justify-between gap-3 rounded-xl px-4 py-3 text-left text-sm text-ink"
                       >
                         <span>{p}</span>
                         <Send className="h-3.5 w-3.5 shrink-0 text-muted" />

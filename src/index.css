@@ -57,7 +57,7 @@
   /* Default: Crisp Daylight White Theme (Linear / Vercel Light) */
   :root,
   [data-theme="light"] {
-    --font-sans: "Plus Jakarta Sans Variable", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    --font-sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "HarmonyOS Sans SC", "MiSans", "Segoe UI", system-ui, sans-serif;
     --font-mono: "JetBrains Mono Variable", "Cascadia Mono", "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
 
     --ks-canvas: #f6f7f9;
@@ -204,13 +204,45 @@
 
   code,
   pre,
-  .font-mono {
-    font-family: var(--font-mono);
+  kbd,
+  samp,
+  pre.font-mono,
+  code.font-mono,
+  kbd.font-mono,
+  samp.font-mono,
+  pre .font-mono,
+  code .font-mono,
+  .bg-code,
+  .bg-code .font-mono,
+  .bg-code.font-mono,
+  .ks-code,
+  .ks-code .font-mono {
+    font-family: var(--font-mono) !important;
     font-weight: 450;
+  }
+
+  /* 普通 UI 元素不再使用等宽字体（仅代码/日志框保留等宽） */
+  .font-mono {
+    font-family: var(--font-sans) !important;
+    letter-spacing: 0;
   }
 
   button:not(:disabled) {
     cursor: pointer;
+  }
+}
+
+/* 全站最小字号底线：中文不小于 12px（SVG 图表坐标除外） */
+@layer utilities {
+  .text-\[9px\]:not(svg *),
+  .text-\[9\.5px\]:not(svg *),
+  .text-\[10px\]:not(svg *),
+  .text-\[10\.5px\]:not(svg *),
+  .text-\[11px\]:not(svg *),
+  .text-\[11\.5px\]:not(svg *) {
+    font-size: 12px !important;
+    line-height: 1.5;
+    letter-spacing: normal;
   }
 }
 

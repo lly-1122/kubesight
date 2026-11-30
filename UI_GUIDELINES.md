@@ -35,9 +35,15 @@
 > 组件里请用 Tailwind 语义类（见 `@theme inline` 映射）：`bg-surface text-ink border-line text-muted bg-chip text-ok-ink bg-err-soft` 等。**不要写 `bg-[#fff]` 这类硬编码**。
 
 ## 3. 字体与数字
-- 正文 `Plus Jakarta Sans Variable`；等宽/日志/代码/指标 `JetBrains Mono Variable`；字重基准 **450**。
+## 3. 字体与数字（全站单一同源字体，禁外网 CDN）
+- **唯一 UI 字体**：`"Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif`（本地打包 `@fontsource/noto-sans-sc` 400/500/600，离线/局域网可用）。中文、英文、数字统一同一字形；**彻底禁用 Inter / Plus Jakarta 等纯英文字体，禁止 `fonts.googleapis` 等外部字体 CDN 链接**。
+- **等宽字体仅限代码/日志/原始参数返回**：YAML/JSON 视图、Pod 日志终端、工具原始参数/返回代码块用 `JetBrains Mono`。普通 UI（导航、会话标题、时间、数量徽章、状态文字、按钮、普通资源名）**一律不用 `font-mono`**，数字对齐只用 `tabular-nums`。
+- 字重基准 **450**（标题可用 500/600）。
+- **字号底线（正文下限 12px，禁止偏小发虚的蚂蚁字）**：
+  - 主导航 / 会话标题 / 按钮文案 / 输入框正文 / 推荐指令：**14px（`text-sm`）**；
+  - 次级说明 / 智能体简介 / 工具列表项 / 分组标题：**13px（`text-[13px]`）+ `leading-relaxed`**；
+  - 时间戳 / 数量徽章 / 辅助提示：**12px（`text-xs`）** 底线；全站不得出现 < 12px 的中文；中文正文 `tracking-normal`。
 - 所有会变动/对齐的数字加 `tabular-nums`（等宽数字），避免跳动。
-- 字号梯度（px）：10 / 10.5 / 11 / 11.5 / 12 / 12.5 / 13 / 13.5 / 14 / 14.5 / 16；正文主力 12.5–13.5。
 
 ## 4. 圆角 / 间距 / 阴影
 - 圆角：卡片 `rounded-xl ~ 2xl`；chip/输入 `rounded-md ~ lg`；状态胶囊 `rounded-full`；缩略块 `rounded`。
