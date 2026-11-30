@@ -28,7 +28,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { copyToClipboard } from '@/lib/clipboard';
 import {
   fetchClusterResources,
@@ -751,6 +751,12 @@ export function ClusterResourcesPage({
     },
   ];
 
+  const groupedTabs = [
+    tabSpecs.filter((t) => ['pods', 'deployments', 'statefulsets', 'cronjobs'].includes(t.id)),
+    tabSpecs.filter((t) => ['pvcs', 'configmaps'].includes(t.id)),
+    tabSpecs.filter((t) => ['network', 'nodes', 'events', 'namespaces'].includes(t.id)),
+  ];
+
   const inspectedCleanedRaw = useMemo(() => {
     if (!liveInspected) return null;
     return stripManagedFields(liveInspected.raw);
@@ -798,10 +804,13 @@ export function ClusterResourcesPage({
         )}
 
         <div className="mx-auto flex max-w-[1480px] flex-col gap-2">
-          <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
-            {/* Resource Category Tabs (single-row scrollable on narrower screens) */}
-            <div className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-line-subtle bg-well p-0.5">
-              {tabSpecs.map((t) => {
+          <div className="flex flex-col gap-2">
+            {/* Row 1: 资源切换栏（全宽，无横向滚动；极窄屏自然换行） */}
+            <div className="flex w-full flex-wrap items-center gap-0.5 rounded-lg border border-line-subtle bg-well p-0.5">
+              {groupedTabs.map((grp, gi) => (
+                <Fragment key={gi}>
+                {gi > 0 && <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-line-subtle" />}
+                {grp.map((t) => {
                 const Icon = t.icon;
                 const active = subTab === t.id;
                 return (
@@ -813,13 +822,13 @@ export function ClusterResourcesPage({
                       setSubTab(t.id);
                       if (t.id !== 'pods') setPodStatusFilter('all');
                     }}
-                    className={`ks-tap inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium whitespace-nowrap transition-colors ${
+                    className={`ks-tap inline-flex min-h-9 shrink-0 items-center gap-0.5 rounded-lg border px-2 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
                       active
-                        ? 'bg-surface text-ink shadow-2xs'
-                        : 'text-muted hover:text-ink'
+                        ? 'border-line-strong bg-surface text-ink shadow-2xs'
+                        : 'border-transparent text-muted hover:bg-chip hover:text-ink'
                     }`}
                   >
-                    <Icon className={`h-3 w-3 ${active ? 'text-chart-1' : 'text-muted'}`} />
+                    <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-chart-1' : 'text-muted'}`} />
                     <span>{t.label}</span>
                     <span className="rounded bg-chip px-1 py-px font-mono text-[10px] tabular-nums text-muted">
                       {t.count}
@@ -829,11 +838,14 @@ export function ClusterResourcesPage({
                     )}
                   </button>
                 );
-              })}
+                })}
+                </Fragment>
+              ))}
             </div>
 
-            {/* Right Filters & Actions */}
-            <div className="flex flex-wrap items-center gap-2">
+            {/* Row 2: 筛选工具栏（全宽：左筛选 / 右操作，单行对齐） */}
+            <div className="flex w-full flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
               {subTab !== 'nodes' && subTab !== 'namespaces' && (
                 <select
                   aria-label="筛选命名空间"
@@ -850,14 +862,14 @@ export function ClusterResourcesPage({
                 </select>
               )}
 
-              <div className="relative">
+              <div className="relative min-w-0 max-w-[420px] flex-1">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="筛选名称、镜像、键名或原因…"
-                  className="h-8 w-[180px] rounded-lg border border-line bg-surface pl-8 pr-7 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none sm:w-[210px]"
+                  className="h-8 w-full rounded-lg border border-line bg-surface pl-8 pr-7 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none"
                 />
                 {search && (
                   <button
@@ -871,7 +883,8 @@ export function ClusterResourcesPage({
                   </button>
                 )}
               </div>
-
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
               {subTab === 'pods' && podStatusFilter !== 'all' && !onlyAbnormal && (
                 <button
                   type="button"
@@ -934,6 +947,7 @@ export function ClusterResourcesPage({
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
               </button>
+              </div>
             </div>
           </div>
         </div>
