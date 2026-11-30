@@ -181,7 +181,7 @@ export function NodeComparisonCard({
                 </div>
 
                 {/* CPU / Memory / Disk Proportional Bars */}
-                <div className="grid grid-cols-3 gap-3 md:col-span-6">
+                <div className="grid grid-cols-3 gap-x-6 gap-y-2 md:col-span-6">
                   <CompactBarMetric
                     label="CPU"
                     percent={node.cpuPercent}

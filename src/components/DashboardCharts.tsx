@@ -734,7 +734,7 @@ export function InteractiveTrendChart({
                     textAnchor="end"
                     className="fill-muted font-mono text-[9.5px]"
                   >
-                    {fixedMaxY === 100 ? `${Math.round(val)}%` : val.toFixed(val >= 10 ? 0 : 1)}
+                    {fixedMaxY === 100 ? `${Math.round(val)}%` : formatValue(val)}
                   </text>
                 </g>
               );
