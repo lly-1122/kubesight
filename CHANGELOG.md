@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.0 (2026-11-30)
+
+### 安全与认证体系升级
+- **Nginx 网关全路径强鉴权 (`auth_request`)**：[nginx-configmap.yaml](deploy/nginx-configmap.yaml) 在 `/api/`、`/prom/`、`/dispatcher/`、`/guard/` 与 `/headlamp/clusters/` 统一挂载内部子请求 `auth_request /_auth_verify`，未认证请求在网关层直接拦截返回 `401`（浏览器直访 `/headlamp/` 自动 `302` 跳转登录页）；关闭 `server_tokens`，补齐严格 `Content-Security-Policy`（`script-src 'self'`、`object-src 'none'`、`frame-ancestors 'self'`）、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 与 `Permissions-Policy`，并将主题防闪烁脚本外置为 `public/theme-init.js` 实现零 CSP 违规。
+- **独立零权限鉴权微服务 (`kubesight-auth`)**：新增 [kubesight-auth.yaml](deploy/kubesight-auth.yaml) 与凭据管理脚本 [set-auth-credentials.sh](deploy/set-auth-credentials.sh)：
+  - 零 K8s RBAC（`automountServiceAccountToken: false`）、非 root 只读文件系统容器加固；
+  - `scrypt (N=16384, r=8, p=1)` 随机加盐哈希 + 恒定时间校验 + 防用户名枚举填充计算；
+  - HMAC-SHA256 签名 + 服务端会话表实时吊销（支持单设备退出与「注销全部设备」）、`HttpOnly; SameSite=Lax` Cookie（HTTPS 下自动启用 `Secure`）、12h 绝对过期 / 4h 空闲过期、密钥缺失默认 Fail-Closed；
+  - 双维度防爆破锁定（`(IP, username)` 组合键 5 次阶梯锁定避免 NAT 同网段误伤，辅以纯 IP 25 次防扫描兜底）、统一错误文案、最小化 `/auth/status` 未登录响应；
+  - 强制自定义头 `X-KubeSight-Auth: 1` + 同源 `Origin/Referer` CSRF 防护；内置可选 RFC 6238 TOTP 2FA（含 30s 时间步防重放）。
+- **极简安全登录页与前端无泄漏门控**：新增 `LoginPage.tsx` 与 `authApi.ts`，采用零开销静态渐变光晕 + 渐隐网格 + 云原生拓扑环背景，不暴露内网 IP；未通过 `/auth/status` 校验前不挂载主控制台、不发起任何业务请求；新增全局 `401` 会话失效拦截器与左侧栏退出/注销全部设备入口。
+- **告警分发器与前端纵深加固**：
+  - `deploy/alert-dispatcher.yaml` 新增 `ALERT_WEBHOOK_TOKEN` Bearer 鉴权、64 KB 请求体上限、每分钟 20 次限流、告警字段清洗与 `<untrusted_alert_data>` 防 Prompt 注入隔离边界；
+  - `MarkdownView.tsx` 叠加 `safeMarkdownUrl.ts` 协议白名单双保险，显式阻断 `javascript:` / `data:` / `vbscript:` 链接。
+- 自动化测试扩充至 **75 个 JS/TS 用例 + 18 个 Python 安全用例**全部通过，`oxlint` 0 警告 0 错误。
+
 ## v1.2.0 (2026-11-28)
 
 ### 新增功能

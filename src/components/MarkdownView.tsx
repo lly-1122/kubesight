@@ -3,6 +3,7 @@ import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { copyToClipboard } from '@/lib/clipboard';
+import { sanitizeMarkdownHref } from '@/lib/safeMarkdownUrl';
 
 export function CopyTextButton({
   text,
@@ -105,16 +106,22 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
               {children}
             </blockquote>
           ),
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer"
-              className="text-info-ink underline decoration-info-line underline-offset-2 hover:opacity-85"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => {
+            const safeHref = sanitizeMarkdownHref(href);
+            if (!safeHref) {
+              return <span className="text-muted underline decoration-dotted">{children}</span>;
+            }
+            return (
+              <a
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-info-ink underline decoration-info-line underline-offset-2 hover:opacity-85"
+              >
+                {children}
+              </a>
+            );
+          },
           table: ({ children }) => (
             <div className="my-3.5 overflow-x-auto rounded-lg border border-line bg-surface">
               <table className="w-full border-collapse text-left text-[12.5px]">{children}</table>

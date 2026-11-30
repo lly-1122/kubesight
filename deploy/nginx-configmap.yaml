@@ -10,6 +10,18 @@ data:
         ''      close;
     }
 
+    map $http_x_forwarded_for $ks_client_ip {
+        default $remote_addr;
+        "~^([^,]+)" $1;
+    }
+
+    limit_req_zone $ks_client_ip zone=kubesight_login_limit:10m rate=12r/m;
+
+    upstream kubesight_auth_backend {
+        server kubesight-auth.kagent.svc.cluster.local:8085;
+        keepalive 16;
+    }
+
     upstream kagent_backend {
         server kagent-controller.kagent.svc.cluster.local:8083;
         keepalive 32;
@@ -38,6 +50,7 @@ data:
     server {
         listen 80;
         server_name _;
+        server_tokens off;
 
         charset utf-8;
         charset_types text/xml text/plain text/css application/javascript application/json image/svg+xml;
@@ -47,18 +60,79 @@ data:
         gzip_min_length 1024;
         gzip_types text/plain text/css application/javascript application/json image/svg+xml;
 
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
         root /usr/share/nginx/html;
         index index.html;
 
+        # Internal auth subrequest used by all protected backend routes
+        location = /_auth_verify {
+            internal;
+            proxy_pass http://kubesight_auth_backend/auth/verify;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header Connection "";
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Original-URI $request_uri;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_read_timeout 5s;
+        }
+
+        location @kubesight_login_redirect {
+            return 302 /;
+        }
+
+        # Public auth endpoints (strictly rate-limited login + CSRF-checked logout/status)
+        location = /auth/login {
+            limit_req zone=kubesight_login_limit burst=8 nodelay;
+            limit_req_status 429;
+            proxy_pass http://kubesight_auth_backend/auth/login;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_read_timeout 10s;
+        }
+
+        location ~ ^/auth/(status|logout|logout-all)$ {
+            proxy_pass http://kubesight_auth_backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_read_timeout 10s;
+        }
+
+        location /auth/ {
+            return 404;
+        }
+
         location = /index.html {
-            add_header Cache-Control "no-store";
+            add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "SAMEORIGIN" always;
+            add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+            add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+            add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'" always;
         }
 
         location /assets/ {
-            add_header Cache-Control "public, max-age=604800, immutable";
+            add_header Cache-Control "public, max-age=604800, immutable" always;
+            add_header X-Content-Type-Options "nosniff" always;
         }
 
         location /api/ {
+            auth_request /_auth_verify;
             proxy_pass http://kagent_backend/api/;
             proxy_http_version 1.1;
             proxy_set_header Connection "";
@@ -73,8 +147,9 @@ data:
             proxy_send_timeout 1800s;
         }
 
-        # Read-only Prometheus query whitelist (GET/HEAD only, fixed internal upstream)
+        # Read-only Prometheus query whitelist (authenticated + GET/HEAD only, fixed internal upstream)
         location ~ ^/prom/api/v1/(query|query_range|alerts|rules|targets|labels|label/[^/]+/values)$ {
+            auth_request /_auth_verify;
             limit_except GET HEAD {
                 deny all;
             }
@@ -87,10 +162,12 @@ data:
         }
 
         location /prom/ {
+            auth_request /_auth_verify;
             return 403;
         }
 
         location /dispatcher/ {
+            auth_request /_auth_verify;
             proxy_pass http://dispatcher_backend/;
             proxy_http_version 1.1;
             proxy_set_header Connection "";
@@ -99,6 +176,7 @@ data:
         }
 
         location /guard/ {
+            auth_request /_auth_verify;
             proxy_pass http://mcp_guard_backend/guard/;
             proxy_http_version 1.1;
             proxy_set_header Connection "";
@@ -106,7 +184,26 @@ data:
             proxy_read_timeout 15s;
         }
 
+        # Headlamp K8s API proxy calls return 401 when unauthenticated so SPA detects session expiry cleanly
+        location /headlamp/clusters/ {
+            auth_request /_auth_verify;
+            proxy_pass http://headlamp_backend/headlamp/clusters/;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_buffering off;
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+        }
+
+        # Direct browser navigation to /headlamp/ redirects to KubeSight login when unauthenticated
         location /headlamp/ {
+            auth_request /_auth_verify;
+            error_page 401 = @kubesight_login_redirect;
             proxy_pass http://headlamp_backend/headlamp/;
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
@@ -125,6 +222,11 @@ data:
         }
 
         location / {
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "SAMEORIGIN" always;
+            add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+            add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+            add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'" always;
             try_files $uri $uri/ /index.html;
         }
     }

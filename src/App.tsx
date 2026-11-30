@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2, RefreshCw, ShieldAlert } from 'lucide-react';
 import { BRAND, SYSTEM_NOISE_ALERTS } from '@/config/brand';
+import {
+  fetchAuthStatus,
+  installAuth401Interceptor,
+  logoutSession,
+} from '@/lib/authApi';
 import {
   buildApprovalMessage,
   createSession,
@@ -50,6 +56,7 @@ import { ClusterResourcesPage } from './components/ClusterResourcesPage';
 import { CommandPalette } from './components/CommandPalette';
 import { FaultDrillModal } from './components/FaultDrillModal';
 import { LiveToastStack } from './components/LiveToastStack';
+import { LoginPage } from './components/LoginPage';
 import { ModelConfigModal } from './components/ModelConfigModal';
 import { OverviewPage } from './components/OverviewPage';
 import { SideNav, type NavTab } from './components/SideNav';
@@ -116,13 +123,24 @@ function writeRouteToHash(tab: NavTab, sessionId?: string, replace = false) {
   }
 }
 
-export function App() {
+interface AuthenticatedAppProps {
+  theme: ThemeMode;
+  onToggleTheme: (next?: ThemeMode) => void;
+  authUsername: string;
+  onLogout: (allDevices?: boolean) => void;
+}
+
+function AuthenticatedApp({
+  theme,
+  onToggleTheme: handleToggleTheme,
+  authUsername,
+  onLogout,
+}: AuthenticatedAppProps) {
   const initialRoute = useMemo(
     () => parseRouteFromHash(typeof window !== 'undefined' ? window.location.hash : ''),
     [],
   );
 
-  const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
   const [activeTab, setActiveTab] = useState<NavTab>(initialRoute.tab);
   const [agents, setAgents] = useState<AgentResponse[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -183,18 +201,6 @@ export function App() {
   const pendingDeepLinkSessionIdRef = useRef<string | undefined>(initialRoute.sessionId);
   const fromHashChangeRef = useRef(false);
   const hasSyncedInitialHashRef = useRef(false);
-
-  const handleToggleTheme = useCallback((next?: ThemeMode) => {
-    setTheme((cur) => {
-      const resolved = next ?? (cur === 'dark' ? 'light' : 'dark');
-      applyTheme(resolved);
-      return resolved;
-    });
-  }, []);
-
-  useEffect(() => {
-    applyTheme(theme);
-  }, [theme]);
 
   useEffect(() => {
     activeTabRef.current = activeTab;
@@ -1076,6 +1082,8 @@ export function App() {
         clusterOnline={agents.some((a) => a.deploymentReady)}
         refreshing={refreshing}
         activeModelLabel={activeModelLabel}
+        authUsername={authUsername}
+        onLogout={onLogout}
         onRefresh={() => void handleManualRefresh()}
         onOpenCommandPalette={() => setCmdOpen(true)}
         onOpenModelConfig={() => setModelModalOpen(true)}
@@ -1271,6 +1279,156 @@ export function App() {
         }}
       />
     </div>
+  );
+}
+
+export function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
+  const [authState, setAuthState] = useState<
+    'checking' | 'unauthenticated' | 'authenticated' | 'error'
+  >('checking');
+  const [authUsername, setAuthUsername] = useState<string>('');
+  const [authConfigured, setAuthConfigured] = useState<boolean>(true);
+  const [totpRequired, setTotpRequired] = useState<boolean>(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authCheckError, setAuthCheckError] = useState<string | null>(null);
+
+  const handleToggleTheme = useCallback((next?: ThemeMode) => {
+    setTheme((cur) => {
+      const resolved = next ?? (cur === 'dark' ? 'light' : 'dark');
+      applyTheme(resolved);
+      return resolved;
+    });
+  }, []);
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  const checkAuth = useCallback(async () => {
+    setAuthState('checking');
+    setAuthCheckError(null);
+    try {
+      const status = await fetchAuthStatus();
+      setAuthConfigured(status.configured);
+      setTotpRequired(status.totpRequired);
+      if (status.authenticated && status.username) {
+        setAuthUsername(status.username);
+        setAuthNotice(null);
+        setAuthState('authenticated');
+      } else {
+        setAuthUsername('');
+        setAuthState('unauthenticated');
+      }
+    } catch (err) {
+      setAuthUsername('');
+      setAuthCheckError(
+        err instanceof Error ? err.message : '无法连接鉴权网关，请确认 kubesight-auth 已就绪',
+      );
+      setAuthState('error');
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void fetchAuthStatus()
+      .then((status) => {
+        if (!active) return;
+        setAuthConfigured(status.configured);
+        setTotpRequired(status.totpRequired);
+        if (status.authenticated && status.username) {
+          setAuthUsername(status.username);
+          setAuthState('authenticated');
+        } else {
+          setAuthState('unauthenticated');
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setAuthCheckError(
+          err instanceof Error ? err.message : '无法连接鉴权网关，请确认 kubesight-auth 已就绪',
+        );
+        setAuthState('error');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authState !== 'authenticated') return;
+    return installAuth401Interceptor(() => {
+      setAuthUsername('');
+      setAuthNotice('登录会话已过期或已在其他设备注销，请重新登录');
+      setAuthState('unauthenticated');
+    });
+  }, [authState]);
+
+  const handleLogout = useCallback((allDevices = false) => {
+    void logoutSession(allDevices).finally(() => {
+      setAuthUsername('');
+      setAuthNotice(allDevices ? '已注销所有设备上的登录会话' : '您已安全退出登录');
+      setAuthState('unauthenticated');
+    });
+  }, []);
+
+  if (authState === 'checking') {
+    return (
+      <div className="flex h-screen w-full flex-col items-center justify-center gap-3 bg-canvas text-ink">
+        <Loader2 className="h-6 w-6 animate-spin text-chart-1" />
+        <div className="text-[13px] font-medium text-muted">正在校验安全会话…</div>
+      </div>
+    );
+  }
+
+  if (authState === 'error') {
+    return (
+      <div className="flex h-screen w-full flex-col items-center justify-center bg-canvas px-4 text-ink">
+        <div className="w-full max-w-[380px] rounded-2xl border border-line bg-surface p-6 text-center shadow-lg">
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-err-line bg-err-soft text-err-ink">
+            <ShieldAlert className="h-5 w-5" />
+          </div>
+          <h1 className="text-[16px] font-semibold text-ink">鉴权网关暂不可达</h1>
+          <p className="mt-1.5 text-[12.5px] text-muted">
+            {authCheckError || '为保障集群安全，未完成身份校验前禁止访问控制台。'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void checkAuth()}
+            className="ks-tap mt-4 inline-flex items-center justify-center gap-1.5 rounded-xl bg-ink px-4 py-2 text-[12.5px] font-semibold text-canvas hover:opacity-90"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>重新连接验证</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === 'unauthenticated') {
+    return (
+      <LoginPage
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        configured={authConfigured}
+        totpRequired={totpRequired}
+        notice={authNotice}
+        onAuthenticated={(username) => {
+          setAuthUsername(username);
+          setAuthNotice(null);
+          setAuthState('authenticated');
+        }}
+      />
+    );
+  }
+
+  return (
+    <AuthenticatedApp
+      theme={theme}
+      onToggleTheme={handleToggleTheme}
+      authUsername={authUsername}
+      onLogout={handleLogout}
+    />
   );
 }
 

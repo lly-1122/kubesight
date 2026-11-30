@@ -3,6 +3,7 @@ import {
   Boxes,
   FlaskConical,
   KeyRound,
+  LogOut,
   Menu,
   MessageSquare,
   Moon,
@@ -11,6 +12,8 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
   Sun,
   X,
 } from 'lucide-react';
@@ -31,6 +34,8 @@ interface SideNavProps {
   clusterOnline: boolean;
   refreshing: boolean;
   activeModelLabel?: string;
+  authUsername?: string;
+  onLogout?: (allDevices?: boolean) => void;
   onRefresh: () => void;
   onOpenCommandPalette: () => void;
   onOpenModelConfig: () => void;
@@ -58,6 +63,8 @@ export function SideNav({
   clusterOnline,
   refreshing,
   activeModelLabel,
+  authUsername,
+  onLogout,
   onRefresh,
   onOpenCommandPalette,
   onOpenModelConfig,
@@ -384,6 +391,51 @@ export function SideNav({
           </div>
         )}
 
+        {/* Authenticated Operator & Logout Controls */}
+        {authUsername && onLogout && (
+          isCompact ? (
+            <button
+              type="button"
+              onClick={() => onLogout(false)}
+              title={`退出登录 (${authUsername})`}
+              aria-label="退出登录"
+              className="ks-tap flex h-8 w-full items-center justify-center rounded-lg border border-line-subtle bg-surface text-muted transition-colors hover:border-err-line hover:text-err-ink"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <div className="flex items-center justify-between gap-1.5 rounded-lg border border-line-subtle bg-surface px-2.5 py-1.5">
+              <div className="flex min-w-0 items-center gap-1.5" title={`当前已认证账号：${authUsername}`}>
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-ok" />
+                <span className="truncate font-mono text-[11.5px] font-medium text-ink">
+                  {authUsername}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => onLogout(true)}
+                  title="注销全部设备的登录会话"
+                  aria-label="注销全部设备"
+                  className="ks-tap inline-flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-err-soft hover:text-err-ink"
+                >
+                  <ShieldOff className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onLogout(false)}
+                  title="退出当前登录"
+                  aria-label="退出登录"
+                  className="ks-tap inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted transition-colors hover:bg-chip-hover hover:text-ink"
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>退出</span>
+                </button>
+              </div>
+            </div>
+          )
+        )}
+
         {/* Cluster Status & Refresh */}
         <div
           className={`flex items-center ${
@@ -473,6 +525,17 @@ export function SideNav({
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
+          {authUsername && onLogout && (
+            <button
+              type="button"
+              onClick={() => onLogout(false)}
+              aria-label="退出登录"
+              title={`退出登录 (${authUsername})`}
+              className="ks-tap rounded-lg border border-line bg-surface p-1.5 text-ink-2 hover:text-err-ink"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </header>
 

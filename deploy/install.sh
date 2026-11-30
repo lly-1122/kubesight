@@ -110,7 +110,12 @@ if [[ "${INSTALL_DRILL_SANDBOX}" == "true" ]]; then
 fi
 kubectl apply -f "${SCRIPT_DIR}/prometheus-rules.yaml"
 
-echo "==> [5/7] 部署 Nginx 网关、MCP 防爆护栏、告警派发器、SRE 多智能体与 RBAC..."
+echo "==> [5/7] 部署网关鉴权服务、Nginx 网关、MCP 防爆护栏、告警派发器、SRE 多智能体与 RBAC..."
+if ! kubectl -n kagent get secret kubesight-auth-secret >/dev/null 2>&1; then
+  bash "${SCRIPT_DIR}/set-auth-credentials.sh"
+fi
+kubectl apply -f "${SCRIPT_DIR}/kubesight-auth.yaml"
+kubectl rollout status deploy/kubesight-auth -n kagent --timeout=90s
 kubectl apply -f "${SCRIPT_DIR}/nginx-configmap.yaml"
 kubectl apply -f "${SCRIPT_DIR}/mcp-guard.yaml"
 kubectl rollout status deploy/kagent-mcp-guard -n kagent --timeout=90s
