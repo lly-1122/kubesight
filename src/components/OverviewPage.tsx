@@ -1224,7 +1224,6 @@ export function OverviewPage({
               embedded
               title={`CPU 与内存趋势 (${formatWindowLabel(timeWindow)})`}
               subtitle={trendSub}
-              fixedMaxY={100}
               refreshing={refreshing}
               formatValue={(v) => `${v.toFixed(1)}%`}
               peakOverlayA={nodeFilter === 'ALL' ? rangeSeries.cpuPeakSeries : undefined}
@@ -1335,7 +1334,7 @@ export function OverviewPage({
     if (id === 'builtin:health_strip') {
       const cells = [
         { label: '近1h重启', value: telemetry.restarts1h, unit: '次', warn: 1, crit: 5 },
-        { label: 'OOMKilled', value: null as number | null, unit: '个', warn: 1, crit: 2 },
+        { label: 'OOMKilled', value: telemetry.oomKilled, unit: '个', warn: 1, crit: 2 },
         { label: '副本不达标', value: telemetry.deploymentsUnavailable, unit: '个', warn: 1, crit: 2 },
         { label: '异常Pod', value: telemetry.podsAbnormal, unit: '个', warn: 1, crit: 2 },
       ];
@@ -1352,12 +1351,21 @@ export function OverviewPage({
                     : v >= c.warn
                       ? 'text-warn-ink'
                       : 'text-ink-2';
+              const dot =
+                v === null || v === undefined
+                  ? 'bg-muted/50'
+                  : v >= c.crit
+                    ? 'bg-err'
+                    : v >= c.warn
+                      ? 'bg-warn'
+                      : 'bg-ok';
               return (
                 <div
                   key={c.label}
-                  className="flex min-w-0 flex-1 items-center justify-between gap-2 px-3 py-1.5"
+                  className="flex min-w-0 flex-1 items-center gap-1.5 px-3 py-1.5"
                   title={`${c.label}：黄 ≥ ${c.warn} · 红 ≥ ${c.crit}（超过阈值柔和变色）`}
                 >
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
                   <span className="truncate text-[12px] text-muted">{c.label}</span>
                   <span className={`shrink-0 font-semibold tabular-nums ${tone}`}>
                     {v === null || v === undefined ? '--' : v}
@@ -1613,98 +1621,14 @@ export function OverviewPage({
 
   return (
     <div className="flex-1">
-      <div className="mx-auto w-full max-w-[1680px] space-y-3.5 px-4 py-4 sm:px-6 sm:py-5">
-        {/* Top Cluster Status & Global Action Bar */}
-        <div className="relative flex flex-wrap items-center justify-between gap-3 overflow-hidden rounded-xl border border-line-subtle bg-surface px-3.5 py-2.5 shadow-2xs">
+      <div className="w-full space-y-3.5 px-4 py-4 sm:px-6 sm:py-5">
+        {/* 单行控制栏：视图切换 + 新建 + 状态 ｜ 节点/命名空间筛选 + 时间 + ⋯ 菜单 */}
+        <div className="relative flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line-subtle bg-surface px-3 py-2 shadow-2xs">
           {refreshing && (
             <div className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden bg-transparent">
               <div className="ks-refresh-bar h-full w-1/3 bg-gradient-to-r from-transparent via-chart-1 to-transparent" />
             </div>
           )}
-
-          <div className="flex flex-wrap items-center gap-2.5 text-[12px]">
-            <span className="inline-flex items-center gap-2 font-semibold text-ink">
-              <span className="relative flex h-2 w-2">
-                {telemetry.promAvailable && nodesHealthy && (
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60" />
-                )}
-                <span
-                  className={`relative inline-flex h-2 w-2 rounded-full ${
-                    !telemetry.promAvailable
-                      ? 'bg-warn'
-                      : nodesHealthy
-                        ? 'bg-ok'
-                        : 'bg-err'
-                  }`}
-                />
-              </span>
-              <span>集群实时监控</span>
-            </span>
-
-            <span className="h-3.5 w-px bg-line-subtle" />
-
-            <button
-              type="button"
-              onClick={() => onOpenHeadlamp('/c/main/nodes')}
-              title="查看节点详情"
-              className="ks-tap rounded-md px-1.5 py-0.5 font-mono text-[11.5px] text-ink-2 transition-colors hover:bg-chip hover:text-ink"
-            >
-              节点{' '}
-              <strong className="font-semibold text-ink">
-                {nodesKnown ? `${telemetry.nodesReady}/${telemetry.nodesTotal}` : '--'}
-              </strong>{' '}
-              Ready
-            </button>
-
-            {telemetry.nodeLoad1 !== null && (
-              <span className="hidden rounded bg-chip px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-ink-2 sm:inline">
-                Load1 {telemetry.nodeLoad1.toFixed(2)}
-              </span>
-            )}
-
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={refreshing}
-              title="点击立即刷新 Prometheus 实时遥测与所有自定义卡片"
-              className="ks-tap inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-well/80 px-2 py-0.5 text-[11px] tabular-nums text-muted transition-colors hover:border-line-strong hover:bg-surface hover:text-ink disabled:opacity-60"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${refreshing ? 'animate-spin text-chart-1' : ''}`}
-              />
-              <span>
-                {refreshing ? '正在同步遥测...' : formatSyncAge(telemetry.fetchedAt, nowTick)}
-              </span>
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Time Window Selector */}
-            <div
-              role="group"
-              aria-label="趋势时间范围"
-              className="inline-flex items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]"
-            >
-              {timeOptions.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onChangeTimeWindow(opt.value)}
-                  className={`ks-tap rounded-md px-2.5 py-1 font-mono font-medium ${
-                    timeWindow === opt.value
-                      ? 'bg-surface text-ink shadow-2xs'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Custom Dashboard View Switcher, Namespace Filter & Edit Mode Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-line-subtle bg-surface/85 px-3 py-2">
           {/* Left: View Switcher + Save-As / New Custom View */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div
@@ -1733,9 +1657,54 @@ export function OverviewPage({
                 );
               })}
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSaveAsMode('clone');
+                setSaveAsName(`${activeView.name} (副本)`);
+                setSaveAsOpen(true);
+              }}
+              title="另存为或新建自定义仪表盘视图"
+              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-strong bg-well px-2.5 text-[11.5px] font-semibold text-ink-2 hover:bg-surface hover:text-ink"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新建</span>
+            </button>
+
+            <span className="mx-0.5 hidden h-3.5 w-px bg-line-subtle sm:inline" />
+
+            <span className="hidden items-center gap-1.5 text-[11.5px] text-muted sm:inline-flex">
+              <span className="relative flex h-2 w-2">
+                {telemetry.promAvailable && nodesHealthy && (
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60" />
+                )}
+                <span
+                  className={`relative inline-flex h-2 w-2 rounded-full ${
+                    !telemetry.promAvailable ? 'bg-warn' : nodesHealthy ? 'bg-ok' : 'bg-err'
+                  }`}
+                />
+              </span>
+              <span className="font-medium tabular-nums text-ink-2">
+                {nodesKnown ? `${telemetry.nodesReady}/${telemetry.nodesTotal} Ready` : '-- Ready'}
+              </span>
+              {telemetry.nodeLoad1 !== null && (
+                <span className="tabular-nums">· Load {telemetry.nodeLoad1.toFixed(2)}</span>
+              )}
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={refreshing}
+                title="立即刷新 Prometheus 实时遥测"
+                className="ks-tap inline-flex items-center gap-1 tabular-nums hover:text-ink disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
+                {refreshing ? '同步中…' : formatSyncAge(telemetry.fetchedAt, nowTick)}
+              </button>
+            </span>
           </div>
 
-          {/* Right: Node Filter + Namespace Filter + Import/Export + Edit Mode Toggle */}
+          {/* Right: Node Filter + Namespace Filter + Time Window + ⋯ Menu */}
           <div className="flex flex-wrap items-center gap-2">
             {/* Global Searchable Node Filter */}
             <div ref={nodeMenuRef} className="relative">
@@ -1864,11 +1833,32 @@ export function OverviewPage({
               onChange={handleImportJsonFile}
             />
 
+            <div
+              role="group"
+              aria-label="趋势时间范围"
+              className="inline-flex items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]"
+            >
+              {timeOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onChangeTimeWindow(opt.value)}
+                  className={`ks-tap rounded-md px-2.5 py-1 font-medium ${
+                    timeWindow === opt.value
+                      ? 'bg-surface text-ink shadow-2xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setActionsOpen((v) => !v)}
-                title="更多操作（导出 / 导入 / 另存 / 自定义布局）"
+                title="更多操作（自定义布局 / 导出 / 导入 / 恢复默认）"
                 aria-label="更多仪表盘操作"
                 className="ks-tap inline-flex h-7 w-7 items-center justify-center rounded-lg border border-line-subtle bg-well text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
               >
@@ -1878,18 +1868,6 @@ export function OverviewPage({
                 <>
                   <div className="fixed inset-0 z-30" onClick={() => setActionsOpen(false)} />
                   <div className="ks-modal-panel absolute right-0 top-9 z-40 w-[190px] overflow-hidden rounded-xl border border-line bg-elevated p-1 text-[12px] shadow-lg">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSaveAsMode('clone');
-                        setSaveAsName(`${activeView.name} (副本)`);
-                        setSaveAsOpen(true);
-                        setActionsOpen(false);
-                      }}
-                      className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-ink-2 hover:bg-chip hover:text-ink"
-                    >
-                      另存 / 新建视图
-                    </button>
                     <button
                       type="button"
                       onClick={() => {

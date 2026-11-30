@@ -22,7 +22,7 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
     assert.equal(PRESET_METRIC_CATALOG.length, 9);
 
     const overviewIds = new Set(def.views[0].layout.map((it) => it.i));
-    assert.ok(overviewIds.has('builtin:cpu_mem_trend'));
+    assert.ok(overviewIds.has('builtin:gauges'));
     assert.ok(overviewIds.has('builtin:workloads'));
     assert.ok(overviewIds.has('builtin:namespaces'));
     assert.ok(overviewIds.has('builtin:health_strip'));
@@ -80,7 +80,7 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
     const migrated = validateAndMigrateDashboardConfig(legacyV1);
     assert.equal(migrated.error, undefined);
     assert.equal(migrated.migrated, true);
-    assert.equal(migrated.config.schemaVersion, 3);
+    assert.equal(migrated.config.schemaVersion, DASHBOARD_SCHEMA_VERSION);
     assert.equal(migrated.config.activeViewId, 'view-custom-duty');
     assert.equal(migrated.config.customWidgets.length, 1);
 
@@ -95,14 +95,13 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
   it('appends new widgets below existing rows and avoids duplicates', () => {
     const def = createDefaultDashboardStorage();
     const layout = def.views[0].layout;
-    const dup = appendWidgetToLayout(layout, 'builtin:cpu_mem_trend', []);
-    assert.equal(dup.length, layout.length);
+    const dup = appendWidgetToLayout(layout, 'builtin:gauges', []);    assert.equal(dup.length, layout.length);
 
     const added = appendWidgetToLayout(layout, 'preset:kagent_resources', []);
     assert.equal(added.length, layout.length + 1);
     const last = added[added.length - 1];
     assert.equal(last.i, 'preset:kagent_resources');
-    assert.equal(last.y, 10);
+    assert.equal(last.y, 6);
   });
 
   it('round-trips exported JSON with custom views & custom PromQL widgets cleanly', () => {

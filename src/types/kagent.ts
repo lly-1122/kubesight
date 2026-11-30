@@ -296,6 +296,7 @@ export interface ClusterTelemetry {
   podsRunning: number | null;
   podsAbnormal: number | null;
   restarts1h: number | null;
+  oomKilled: number | null;
   namespacesCount: number | null;
   deploymentsTotal: number | null;
   deploymentsUnavailable: number | null;
