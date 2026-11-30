@@ -12,21 +12,22 @@ import {
 } from '../src/lib/dashboardConfig.ts';
 
 describe('dashboardConfig schema, presets & JSON persistence', () => {
-  it('provides 2 built-in preset views and complete 9 builtin + 9 preset widget catalogs', () => {
+  it('provides 2 built-in preset views and complete 10 builtin + 9 preset widget catalogs', () => {
     const def = createDefaultDashboardStorage();
     assert.equal(def.schemaVersion, DASHBOARD_SCHEMA_VERSION);
     assert.equal(def.views.length, 2);
     assert.equal(def.activeViewId, 'view-overview');
     assert.equal(def.views[1].name, '性能与容量预警');
-    assert.equal(BUILTIN_WIDGET_CATALOG.length, 9);
+    assert.equal(BUILTIN_WIDGET_CATALOG.length, 10);
     assert.equal(PRESET_METRIC_CATALOG.length, 9);
 
     const overviewIds = new Set(def.views[0].layout.map((it) => it.i));
-    assert.ok(overviewIds.has('builtin:gauges'));
-    assert.ok(overviewIds.has('preset:pod_restarts_1h'));
-    assert.ok(overviewIds.has('preset:oom_killed'));
-    assert.ok(overviewIds.has('preset:deploy_unavail'));
-    assert.ok(overviewIds.has('preset:abnormal_pods'));
+    assert.ok(overviewIds.has('builtin:cpu_mem_trend'));
+    assert.ok(overviewIds.has('builtin:workloads'));
+    assert.ok(overviewIds.has('builtin:namespaces'));
+    assert.ok(overviewIds.has('builtin:health_strip'));
+    assert.ok(overviewIds.has('builtin:alerts'));
+    assert.ok(overviewIds.has('builtin:agents'));
 
     const capacityIds = new Set(def.views[1].layout.map((it) => it.i));
     assert.ok(capacityIds.has('builtin:node_comparison'));
@@ -79,7 +80,7 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
     const migrated = validateAndMigrateDashboardConfig(legacyV1);
     assert.equal(migrated.error, undefined);
     assert.equal(migrated.migrated, true);
-    assert.equal(migrated.config.schemaVersion, 2);
+    assert.equal(migrated.config.schemaVersion, 3);
     assert.equal(migrated.config.activeViewId, 'view-custom-duty');
     assert.equal(migrated.config.customWidgets.length, 1);
 
@@ -94,7 +95,7 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
   it('appends new widgets below existing rows and avoids duplicates', () => {
     const def = createDefaultDashboardStorage();
     const layout = def.views[0].layout;
-    const dup = appendWidgetToLayout(layout, 'builtin:gauges', []);
+    const dup = appendWidgetToLayout(layout, 'builtin:cpu_mem_trend', []);
     assert.equal(dup.length, layout.length);
 
     const added = appendWidgetToLayout(layout, 'preset:kagent_resources', []);

@@ -1,6 +1,6 @@
 import type { MetricScope, MetricThreshold, MetricUnit, MetricVizType } from './promCustomApi.ts';
 
-export const DASHBOARD_SCHEMA_VERSION = 2;
+export const DASHBOARD_SCHEMA_VERSION = 3;
 export const DASHBOARD_STORAGE_KEY = 'ks-custom-dashboard-v1';
 
 export type BuiltinWidgetId =
@@ -12,7 +12,8 @@ export type BuiltinWidgetId =
   | 'builtin:network_trend'
   | 'builtin:pod_hotspots'
   | 'builtin:alerts'
-  | 'builtin:agents';
+  | 'builtin:agents'
+  | 'builtin:health_strip';
 
 export type PresetWidgetId =
   | 'preset:pod_restarts_1h'
@@ -74,7 +75,7 @@ export interface DashboardViewConfig {
 }
 
 export interface DashboardStorageV1 {
-  schemaVersion: 2;
+  schemaVersion: typeof DASHBOARD_SCHEMA_VERSION;
   activeViewId: string;
   views: DashboardViewConfig[];
   customWidgets: MetricWidgetDefinition[];
@@ -143,6 +144,13 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetMeta[] = [
     title: '智能体与一键巡检',
     description: '在线 SRE 智能体入口与常用巡检快捷指令',
     defaultSize: { w: 6, h: 4, minW: 4, minH: 3 },
+  },
+  {
+    id: 'builtin:health_strip',
+    category: 'builtin',
+    title: '集群健康状态条',
+    description: '重启 / OOM / 副本不达标 / 异常 Pod 紧凑四格健康条（阈值见 tooltip）',
+    defaultSize: { w: 12, h: 1, minW: 6, minH: 1 },
   },
 ];
 
@@ -279,21 +287,18 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
 
 export function buildPresetOverviewLayout(): DashboardGridItem[] {
   return [
-    { i: 'builtin:gauges', x: 0, y: 0, w: 5, h: 4, minW: 4, minH: 3 },
-    { i: 'builtin:workloads', x: 5, y: 0, w: 4, h: 4, minW: 3, minH: 3 },
-    { i: 'builtin:namespaces', x: 9, y: 0, w: 3, h: 4, minW: 3, minH: 3 },
-    { i: 'preset:pod_restarts_1h', x: 0, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'preset:oom_killed', x: 3, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'preset:deploy_unavail', x: 6, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'preset:abnormal_pods', x: 9, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'builtin:alerts', x: 0, y: 6, w: 6, h: 4, minW: 4, minH: 3 },
-    { i: 'builtin:agents', x: 6, y: 6, w: 6, h: 4, minW: 4, minH: 3 },
+    { i: 'builtin:cpu_mem_trend', x: 0, y: 0, w: 8, h: 6, minW: 6, minH: 4 },
+    { i: 'builtin:workloads', x: 8, y: 0, w: 4, h: 3, minW: 3, minH: 2 },
+    { i: 'builtin:namespaces', x: 8, y: 3, w: 4, h: 3, minW: 3, minH: 2 },
+    { i: 'builtin:health_strip', x: 0, y: 6, w: 12, h: 1, minW: 6, minH: 1 },
+    { i: 'builtin:alerts', x: 0, y: 7, w: 6, h: 3, minW: 4, minH: 2 },
+    { i: 'builtin:agents', x: 6, y: 7, w: 6, h: 3, minW: 4, minH: 2 },
   ];
 }
 
 export function buildPresetCapacityLayout(): DashboardGridItem[] {
   return [
-    { i: 'builtin:node_comparison', x: 0, y: 0, w: 12, h: 3, minW: 6, minH: 2 },
+    { i: 'builtin:node_comparison', x: 0, y: 0, w: 12, h: 2, minW: 6, minH: 2 },
     { i: 'preset:root_disk_usage', x: 0, y: 3, w: 6, h: 2, minW: 3, minH: 2 },
     { i: 'preset:mem_request_ratio', x: 6, y: 3, w: 6, h: 2, minW: 3, minH: 2 },
     { i: 'builtin:cpu_mem_trend', x: 0, y: 5, w: 6, h: 4, minW: 4, minH: 3 },
