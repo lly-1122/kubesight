@@ -13,6 +13,7 @@ import {
   parseSessionTasks,
   type ParsedSession,
 } from './taskParser.ts';
+import { TRUNC } from './truncation.ts';
 
 /**
  * Redacts common credentials, API keys, tokens, passwords, and Bearer headers with `[REDACTED]`.
@@ -167,7 +168,13 @@ export function buildSessionDigestForReport({
     lines.push(`\n委派根因工单摘要:\n${redactSensitiveText(parsed.rcaSummary.slice(0, 1000))}`);
   }
 
-  return lines.join('\n');
+  // 总字符上限：长会话（多轮 × 多工具 × 子智能体）时 digest 会无界膨胀并直接喂给 LLM，
+  // 这里按预算做「保头 + 保尾 + 中间省略」的硬截断，避免 token 成本失控。
+  const body = lines.join('\n');
+  if (body.length <= TRUNC.DIGEST_MAX) return body;
+  const headLen = Math.floor(TRUNC.DIGEST_MAX * 0.7);
+  const tailLen = Math.floor(TRUNC.DIGEST_MAX * 0.25);
+  return `${body.slice(0, headLen)}\n\n…[报告摘要较长，已按 ${TRUNC.DIGEST_MAX} 字符预算截断，完整细节请在会话中查看]…\n\n${body.slice(-tailLen)}`;
 }
 
 /**

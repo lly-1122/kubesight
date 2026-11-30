@@ -29,6 +29,7 @@ data:
     ALERT_WEBHOOK_TOKEN = os.getenv("ALERT_WEBHOOK_TOKEN", "").strip()
     MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", "65536"))
     ALERT_RATE_LIMIT_PER_MIN = int(os.getenv("ALERT_RATE_LIMIT_PER_MIN", "20"))
+    DRILL_RATE_LIMIT_PER_MIN = int(os.getenv("DRILL_RATE_LIMIT_PER_MIN", "10"))
 
     K8S_API = "https://kubernetes.default.svc.cluster.local"
     SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -44,6 +45,7 @@ data:
     last_backfill_at = 0.0
     rate_lock = threading.Lock()
     alert_rate_buckets = {}
+    drill_rate_buckets = {}
 
     _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
     _K8S_IDENT_RE = re.compile(r"[^a-zA-Z0-9._-]")
@@ -94,6 +96,21 @@ data:
             alert_rate_buckets[key] = bucket
             return True
 
+    def _check_drill_rate_limit(source_ip):
+        # /drill/trigger 现状无 Bearer 鉴权（前端 drillApi 仅带 Content-Type），此处加最小限流防滥用/误触刷屏
+        now = time.time()
+        key = (source_ip or "unknown").strip()
+        with rate_lock:
+            if len(drill_rate_buckets) > 500:
+                drill_rate_buckets.clear()
+            bucket = [ts for ts in drill_rate_buckets.get(key, []) if ts >= now - 60.0]
+            if len(bucket) >= DRILL_RATE_LIMIT_PER_MIN:
+                drill_rate_buckets[key] = bucket
+                return False
+            bucket.append(now)
+            drill_rate_buckets[key] = bucket
+            return True
+
     def _save_history_locked():
         if not HISTORY_FILE:
             return
@@ -119,7 +136,9 @@ data:
                     alert_history.clear()
                     for item in items[-100:]:
                         if isinstance(item, dict) and item.get("alertname"):
-                            alert_history.append(item)
+                            clean = _sanitize_record(item)
+                            if clean:
+                                alert_history.append(clean)
                 print(f"[DISPATCHER] loaded {len(alert_history)} alerts from disk", flush=True)
         except Exception as e:
             print("[DISPATCHER] load history warn: " + str(e), flush=True)
@@ -147,16 +166,29 @@ data:
             m = re.search(r"-\s*" + label + r"\s*[:：]\s*([^\r\n]+)", prompt_text)
             if not m:
                 return ""
-            val = m.group(1).strip()
+            val = _CTRL_RE.sub("", m.group(1)).strip()
             return "" if val in ("-", "None", "null", "cluster") else val
         return {
-            "alertname": m_alert.group(1).strip(),
-            "severity": _field("级别") or "warning",
-            "namespace": _field("命名空间"),
-            "pod": _field("Pod"),
-            "summary": _field("摘要"),
-            "description": _field("详情"),
+            "alertname": _sanitize_text(m_alert.group(1), 80, collapse_newlines=True) or "UnknownAlert",
+            "severity": _sanitize_severity(_field("级别")),
+            "namespace": _sanitize_k8s_label(_field("命名空间"), 128),
+            "pod": _sanitize_k8s_label(_field("Pod"), 128),
+            "summary": _sanitize_text(_field("摘要"), 240, collapse_newlines=True),
+            "description": _sanitize_text(_field("详情"), 600, collapse_newlines=True),
         }
+
+    def _sanitize_record(rec):
+        """统一裁剪历史/回填告警记录字段（长度上限 + 去控制字符），防止 /alerts 上下文膨胀。"""
+        if not isinstance(rec, dict):
+            return None
+        out = dict(rec)
+        out["alertname"] = _sanitize_text(out.get("alertname"), 80, collapse_newlines=True) or "UnknownAlert"
+        out["severity"] = _sanitize_severity(out.get("severity"))
+        out["namespace"] = _sanitize_k8s_label(out.get("namespace"), 128)
+        out["pod"] = _sanitize_k8s_label(out.get("pod"), 128)
+        out["summary"] = _sanitize_text(out.get("summary"), 240, collapse_newlines=True)
+        out["description"] = _sanitize_text(out.get("description"), 600, collapse_newlines=True)
+        return out
 
     def _kagent_get_json(path, timeout=8):
         req = urllib.request.Request(
@@ -370,14 +402,19 @@ data:
     def notify_tg(text):
         if not TG_TOKEN or not TG_CHAT:
             return
-        try:
-            url = "https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage"
-            data = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": text}).encode()
-            req = urllib.request.Request(url, data=data, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as r:
-                print("[DISPATCHER] telegram " + str(r.status), flush=True)
-        except Exception as e:
-            print("[DISPATCHER] telegram error: " + str(e), flush=True)
+        url = "https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage"
+        data = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": text}).encode()
+        attempts = 2
+        for attempt in range(1, attempts + 1):
+            try:
+                req = urllib.request.Request(url, data=data, method="POST")
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    print("[DISPATCHER] telegram ok status=" + str(r.status), flush=True)
+                    return
+            except Exception as e:
+                print(f"[DISPATCHER] telegram error attempt={attempt}/{attempts}: {type(e).__name__}: {e}", flush=True)
+                if attempt < attempts:
+                    time.sleep(1.5 * attempt)
 
     def invoke_kagent(record, alert_text):
         payload = {
@@ -393,35 +430,44 @@ data:
                 }
             },
         }
-        req = urllib.request.Request(
-            KAGENT_A2A_URL,
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "X-User-Id": KAGENT_USER_ID},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                body = resp.read().decode("utf-8", "replace")
-                print("[DISPATCHER] kagent resp (" + str(resp.status) + "): " + body[:800], flush=True)
-                try:
-                    obj = json.loads(body)
-                    res = obj.get("result") or {}
-                    ctx_id = res.get("contextId")
-                    state = (res.get("status") or {}).get("state")
-                    with history_lock:
-                        if ctx_id:
-                            record["session_id"] = ctx_id
-                        record["state"] = state or "done"
-                        _save_history_locked()
-                except Exception:
-                    with history_lock:
-                        record["state"] = "done"
-                        _save_history_locked()
-        except Exception as e:
-            print("[DISPATCHER] kagent call ended/exc: " + str(e), flush=True)
-            with history_lock:
-                record["state"] = "error"
-                _save_history_locked()
+        attempts = 2
+        last_exc = None
+        for attempt in range(1, attempts + 1):
+            try:
+                req = urllib.request.Request(
+                    KAGENT_A2A_URL,
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json", "X-User-Id": KAGENT_USER_ID},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    body = resp.read().decode("utf-8", "replace")
+                    print("[DISPATCHER] kagent resp status=" + str(resp.status) + " body=" + body[:800], flush=True)
+                    try:
+                        obj = json.loads(body)
+                        res = obj.get("result") or {}
+                        ctx_id = res.get("contextId")
+                        state = (res.get("status") or {}).get("state")
+                        with history_lock:
+                            if ctx_id:
+                                record["session_id"] = ctx_id
+                            record["state"] = state or "done"
+                            _save_history_locked()
+                    except Exception as pe:
+                        print(f"[DISPATCHER] kagent resp parse warn: {type(pe).__name__}: {pe}", flush=True)
+                        with history_lock:
+                            record["state"] = "done"
+                            _save_history_locked()
+                    return
+            except Exception as e:
+                last_exc = e
+                print(f"[DISPATCHER] kagent call error attempt={attempt}/{attempts}: {type(e).__name__}: {e}", flush=True)
+                if attempt < attempts:
+                    time.sleep(2.0 * attempt)
+        print("[DISPATCHER] kagent call failed after retries: " + str(last_exc), flush=True)
+        with history_lock:
+            record["state"] = "error"
+            _save_history_locked()
 
     class Handler(BaseHTTPRequestHandler):
         def _send_bytes(self, status, body, content_type, head_only=False):
@@ -452,11 +498,18 @@ data:
                 return
 
             if path == "/drill/trigger":
+                drill_ip = (self.headers.get("X-Real-IP") or (self.client_address[0] if self.client_address else "unknown"))
+                if not _check_drill_rate_limit(drill_ip):
+                    print(f"[DISPATCHER] drill trigger rate-limited ip={drill_ip}", flush=True)
+                    self._send_bytes(429, b'{"error":"drill rate limit exceeded"}', "application/json; charset=utf-8")
+                    return
                 try:
                     action = str((data or {}).get("action") or "").strip()
                     result = trigger_drill(action)
+                    print(f"[DISPATCHER] drill trigger action={action} ip={drill_ip}", flush=True)
                     self._send_bytes(200, json.dumps(result, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
                 except Exception as e:
+                    print(f"[DISPATCHER] drill trigger error: {type(e).__name__}: {e}", flush=True)
                     err_body = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
                     self._send_bytes(500, err_body, "application/json; charset=utf-8")
                 return
@@ -547,9 +600,8 @@ data:
                     limit = 50
                 with history_lock:
                     empty = len(alert_history) == 0
-                if empty:
-                    backfill_from_kagent(force=False)
-                elif (time.time() - last_backfill_at) >= 30:
+                # 非阻塞回填：无论空/陈旧都放后台线程，避免同步回填拖死 GET /alerts（backfill_lock 已防并发）
+                if empty or (time.time() - last_backfill_at) >= 30:
                     threading.Thread(target=backfill_from_kagent, args=(False,), daemon=True).start()
                 with history_lock:
                     items = list(reversed(alert_history))[:limit]

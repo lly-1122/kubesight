@@ -18,6 +18,7 @@ import {
   prettyFormatValue,
 } from '@/lib/taskParser';
 import type { ToolCallItem, TraceStep } from '@/types/kagent';
+import { TRUNC } from '@/lib/truncation';
 
 interface ExecutionStepsProps {
   steps: TraceStep[];
@@ -233,7 +234,12 @@ function ToolRow({
             </button>
           </div>
           <pre className="max-h-40 overflow-auto rounded bg-code p-2 font-mono text-[11.5px] leading-relaxed text-ink">
-            {prettyFormatValue(tool.args) || '{}'}
+            {(() => {
+              const argsText = prettyFormatValue(tool.args) || '{}';
+              return argsText.length > TRUNC.UI_TOOL_ARGS_PREVIEW
+                ? `${argsText.slice(0, TRUNC.UI_TOOL_ARGS_PREVIEW)}\n… (参数较长已截断；共 ${argsText.length} 字符，可点“复制详情”获取完整内容)`
+                : argsText;
+            })()}
           </pre>
 
           {tool.responseText && (
@@ -246,8 +252,8 @@ function ToolRow({
                     : 'bg-code text-ink-2'
                 }`}
               >
-                {tool.responseText.length > 5000
-                  ? `${tool.responseText.slice(0, 5000)}\n... (已截断，共 ${tool.responseText.length} 字符)`
+                {tool.responseText.length > TRUNC.UI_TOOL_RESPONSE_PREVIEW
+                  ? `${tool.responseText.slice(0, TRUNC.UI_TOOL_RESPONSE_PREVIEW)}\n... (已截断，共 ${tool.responseText.length} 字符)`
                   : tool.responseText}
               </pre>
             </>

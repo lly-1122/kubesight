@@ -272,21 +272,32 @@ export function ClusterResourcesPage({
   );
 
   // Initial load + 15s silent background polling (zero white flash)
+  // 页面隐藏时暂停轮询；组件卸载/切页时 abort 在途请求；单次请求另带 10s 超时（见 fetchK8sList）。
   useEffect(() => {
     let active = true;
+    const ctrl = new AbortController();
     const pull = async () => {
-      const next = await fetchClusterResources();
-      if (!active) return;
-      setSnapshot(next);
-      setLoading(false);
-      setRefreshing(false);
+      try {
+        const next = await fetchClusterResources(ctrl.signal);
+        if (!active) return;
+        setSnapshot(next);
+        setLoading(false);
+        setRefreshing(false);
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setLoading(false);
+        setRefreshing(false);
+      }
     };
     void pull();
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void pull();
     }, 15_000);
     return () => {
       active = false;
+      ctrl.abort();
       window.clearInterval(timer);
     };
   }, []);
@@ -318,11 +329,16 @@ export function ClusterResourcesPage({
 
   const handleManualRefresh = () => {
     setRefreshing(true);
-    void fetchClusterResources().then((next) => {
-      setSnapshot(next);
-      setLoading(false);
-      setRefreshing(false);
-    });
+    void fetchClusterResources()
+      .then((next) => {
+        setSnapshot(next);
+        setLoading(false);
+        setRefreshing(false);
+      })
+      .catch(() => {
+        setLoading(false);
+        setRefreshing(false);
+      });
   };
 
   const abnormalPodsCount = useMemo(
@@ -871,6 +887,14 @@ export function ClusterResourcesPage({
       {/* Main Table Viewport */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5">
         <div className="mx-auto max-w-[1480px]">
+          {snapshot.available && snapshot.degraded && snapshot.degraded.length > 0 && (
+            <div className="mb-3 flex items-start gap-2 rounded-lg border border-warn-line bg-warn-soft/60 px-3 py-2 text-[12px] text-warn-ink">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                部分资源拉取失败（{snapshot.degraded.join('、')}），下方为其余可用数据；缺失项不代表为空，可点“刷新”重试。
+              </span>
+            </div>
+          )}
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-24 text-[13px] text-muted">
               <Loader2 className="h-4 w-4 animate-spin text-chart-1" />

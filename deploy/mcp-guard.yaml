@@ -58,6 +58,9 @@ data:
     FAILURE_TTL_SECONDS = int(os.getenv("FAILURE_TTL_SECONDS", "90"))
     CLEANUP_INTERVAL_SECONDS = int(os.getenv("CLEANUP_INTERVAL_SECONDS", "60"))
     UPSTREAM_TIMEOUT = int(os.getenv("UPSTREAM_TIMEOUT", "120"))
+    MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", "65536"))
+    MAX_LIST_ITEMS = int(os.getenv("MAX_LIST_ITEMS", "200"))
+    DEEP_MAX_LIST_ITEMS = int(os.getenv("DEEP_MAX_LIST_ITEMS", "500"))
 
     WRITE_TOOLS = frozenset({
         "k8s_rollout",
@@ -265,26 +268,45 @@ data:
         res = rpc_obj.get("result")
         if not isinstance(res, dict):
             return rpc_obj, False
-        content = res.get("content")
-        if not isinstance(content, list):
-            return rpc_obj, False
         lim = limits or {
             "max_output_chars": MAX_OUTPUT_CHARS,
             "head_chars": HEAD_CHARS,
             "middle_budget": MIDDLE_SNIPPET_CHARS,
             "tail_chars": TAIL_CHARS,
         }
+        per_item_max = lim["max_output_chars"]
+        # 总聚合预算：多段 content 合计不得超过（单条上限 × 2），封堵 N 段各 4000 的放大漏洞
+        total_budget = lim.get("total_budget_chars") or (per_item_max * 2)
         changed = False
-        new_content = []
-        for item in content:
-            if isinstance(item, dict) and isinstance(item.get("text"), str):
+        used = 0
+        content = res.get("content")
+        out_res = dict(res)
+        if isinstance(content, list):
+            new_content = []
+            for item in content:
+                if not (isinstance(item, dict) and isinstance(item.get("text"), str)):
+                    new_content.append(item)
+                    continue
                 orig = item["text"]
+                remaining = max(0, total_budget - used)
+                if remaining <= 0:
+                    note = (
+                        f"[已截断：本条内容因单次返回总字符预算 {total_budget} 已用尽而省略"
+                        f"（原 {len(orig)} 字符），请缩小查询范围或分页]"
+                    )
+                    cloned = dict(item)
+                    cloned["text"] = note
+                    new_content.append(cloned)
+                    changed = True
+                    used += len(note)
+                    continue
+                eff_max = max(200, min(per_item_max, remaining))
                 processed = truncate_text(
                     orig,
-                    max_chars=lim["max_output_chars"],
-                    head_chars=lim["head_chars"],
-                    middle_budget=lim["middle_budget"],
-                    tail_chars=lim["tail_chars"],
+                    max_chars=eff_max,
+                    head_chars=min(lim["head_chars"], eff_max // 2),
+                    middle_budget=min(lim["middle_budget"], max(200, eff_max // 4)),
+                    tail_chars=min(lim["tail_chars"], eff_max // 2),
                 )
                 if processed != orig:
                     cloned = dict(item)
@@ -293,13 +315,26 @@ data:
                     changed = True
                 else:
                     new_content.append(item)
-            else:
-                new_content.append(item)
+                used += len(processed)
+            out_res["content"] = new_content
+        # 封堵 structuredContent 绕过：结构化内容若过大，直接替换为省略占位（否则完全不经过截断）
+        sc = res.get("structuredContent")
+        if sc is not None:
+            try:
+                sc_json = json.dumps(sc, ensure_ascii=False)
+            except Exception as exc:
+                sc_json = str(sc)
+                print(f"[MCP-GUARD] structuredContent serialize warn: {exc}", flush=True)
+            if len(sc_json) > per_item_max:
+                out_res["structuredContent"] = {
+                    "_truncated": True,
+                    "note": f"structuredContent 过大（{len(sc_json)} 字符）已省略，请缩小查询范围或分页",
+                    "originalChars": len(sc_json),
+                }
+                changed = True
         if not changed:
             return rpc_obj, False
         out = dict(rpc_obj)
-        out_res = dict(res)
-        out_res["content"] = new_content
         out["result"] = out_res
         return out, True
 
@@ -330,8 +365,16 @@ data:
                             ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
                             out_lines.append("data: " + json.dumps(new_obj, ensure_ascii=False) + ending)
                             continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"[MCP-GUARD] sse data parse/trunc warn: {type(exc).__name__}: {exc}", flush=True)
+                        # 解析失败也可能夹带超大非 JSON 数据：做硬截断，封堵“解析失败绕过截断”
+                        maxc = (limits or {}).get("max_output_chars", MAX_OUTPUT_CHARS)
+                        if len(payload_str) > maxc:
+                            ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                            kept = payload_str[:maxc] + f"...[已截断：解析失败的超大片段，原 {len(payload_str)} 字符]"
+                            out_lines.append("data: " + kept + ending)
+                            modified = True
+                            continue
             out_lines.append(line)
         if not modified:
             return raw_bytes, had_error, False
@@ -348,7 +391,14 @@ data:
             }
         try:
             obj = json.loads(raw_bytes.decode("utf-8", "replace"))
-        except Exception:
+        except Exception as exc:
+            print(f"[MCP-GUARD] json body parse warn: {type(exc).__name__}: {exc}", flush=True)
+            # 解析失败仍可能是超大原文：做硬截断，避免绕过截断
+            maxc = (limits or {}).get("max_output_chars", MAX_OUTPUT_CHARS)
+            text = raw_bytes.decode("utf-8", "replace")
+            if len(text) > maxc:
+                clipped = (text[:maxc] + f"...[已截断：解析失败的超大响应，原 {len(text)} 字符]").encode("utf-8")
+                return clipped, False, True
             return raw_bytes, False, False
         had_error = is_error_tool_result(obj)
         new_obj, modified = truncate_rpc_payload(obj, limits=limits)
@@ -508,6 +558,17 @@ data:
                 clean_args["tail_lines"] = clamped
                 clean_args.pop("tailLines", None)
 
+            # 1b) Clamp list-type queries (events/resources 等) 的条数上限，配合字符截断双保险
+            if tool_name in ("k8s_get_resources", "k8s_get_events", "k8s_describe_resource"):
+                list_cap = DEEP_MAX_LIST_ITEMS if is_deep else MAX_LIST_ITEMS
+                for lk in ("limit", "max_items", "maxItems", "page_size", "pageSize"):
+                    if lk in clean_args:
+                        try:
+                            iv = int(clean_args.get(lk))
+                        except (TypeError, ValueError):
+                            continue
+                        clean_args[lk] = max(1, min(iv, list_cap))
+
             # 2) Always block dumping giant Prometheus generated rulefiles ConfigMaps (>150KB)
             if tool_name in ("k8s_get_resource_yaml", "k8s_get_resources", "k8s_describe_resource"):
                 rtype = str(clean_args.get("resource_type") or "").strip().lower()
@@ -519,12 +580,8 @@ data:
                         family,
                     )
 
-            # 3) Write/remediation tools are strictly exempt from read-call rate cap
-            if tool_name in WRITE_TOOLS:
-                return clean_args, None, family
-
             with self._lock:
-                # 4) Repeated failure circuit breaker (sliding TTL window)
+                # 4) Repeated-failure circuit breaker (sliding TTL window) —— 读/写工具都纳入
                 fkey = (sid, family)
                 fdq = self._failures.get(fkey)
                 if fdq is not None:
@@ -532,11 +589,16 @@ data:
                     if not fdq:
                         del self._failures[fkey]
                     elif len(fdq) >= self.max_failures:
+                        scope_word = "写操作" if tool_name in WRITE_TOOLS else "同类查询"
                         return (
                             clean_args,
-                            f"[熔断保护] 同类查询（{family}）在 {self.failure_ttl_sec}s 内已连续失败 {len(fdq)} 次（常见原因：403 权限受限或资源不存在），已中止重复试探。请立即停止重试并基于已有信息向用户作答。",
+                            f"[熔断保护] {scope_word}（{family}）在 {self.failure_ttl_sec}s 内已连续失败 {len(fdq)} 次（常见原因：403 权限受限 / 资源不存在 / 参数错误），已中止重复试探。请检查失败原因后基于已有信息处理，勿盲目重试。",
                             family,
                         )
+
+                # 3) Write/remediation tools: 免于“只读调用次数上限”，但仍受上面的失败熔断约束（防止写失败无限重试）
+                if tool_name in WRITE_TOOLS:
+                    return clean_args, None, family
 
                 # 5) Sliding-window read tool-call cap per MCP session
                 cdq = self._calls.setdefault(sid, collections.deque())
@@ -557,8 +619,7 @@ data:
             return clean_args, None, family
 
         def record_outcome(self, session_id: str, tool_name: str, family: str, is_error: bool) -> None:
-            if tool_name in WRITE_TOOLS:
-                return
+            # 写工具也纳入失败统计与熔断（防止写失败无限重试）；成功则清除失败窗口
             sid = session_id or "_anonymous"
             fkey = (sid, family)
             now = self.clock()
@@ -567,6 +628,7 @@ data:
                     fdq = self._failures.setdefault(fkey, collections.deque())
                     self._prune_deque(fdq, now - self.failure_ttl_sec)
                     fdq.append(now)
+                    print(f"[MCP-GUARD] failure recorded sid={sid[:10]} tool={tool_name} family={family} n={len(fdq)}", flush=True)
                 else:
                     self._failures.pop(fkey, None)
 
@@ -604,7 +666,9 @@ data:
         def _forward_headers(self) -> dict:
             out = {}
             for k, v in self.headers.items():
-                if k.lower() not in HOP_BY_HOP_HEADERS:
+                lk = k.lower()
+                # 去掉 Accept-Encoding：强制上游返回未压缩内容，否则 gzip 会让截断失效/被绕过
+                if lk not in HOP_BY_HOP_HEADERS and lk != "accept-encoding":
                     out[k] = v
             return out
 
@@ -623,6 +687,17 @@ data:
             except urllib.error.HTTPError as e:
                 resp_headers = {k: v for k, v in e.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
                 return e.code, resp_headers, e.read()
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                # 上游超时/连接拒绝/DNS 失败等：返回清晰的 502 JSON-RPC 错误，而不是硬崩溃丢弃连接
+                print(f"[MCP-GUARD] upstream error {method} {target_url}: {type(e).__name__}: {e}", flush=True)
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32603, "message": f"upstream unreachable/timeout: {e}"},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                return 502, {"Content-Type": "application/json; charset=utf-8"}, body
 
         def _stream_get_mcp(self):
             host = UPSTREAM_PARSED.hostname or "kagent-tools.kagent.svc.cluster.local"
@@ -686,6 +761,13 @@ data:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = 0
+            if length < 0:
+                self._send_simple(400, b'{"error":"invalid content-length"}', "application/json; charset=utf-8")
+                return
+            if length > MAX_BODY_BYTES:
+                print(f"[MCP-GUARD] reject oversized body {length} > {MAX_BODY_BYTES}", flush=True)
+                self._send_simple(413, b'{"error":"payload too large"}', "application/json; charset=utf-8")
+                return
             raw_body = self.rfile.read(length) if length > 0 else b""
 
             # Admin runtime mode control endpoint (/guard/mode)

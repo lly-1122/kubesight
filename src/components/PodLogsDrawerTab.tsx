@@ -128,6 +128,7 @@ export function PodLogsDrawerTab({
   useEffect(() => {
     if (!autoTail || previous) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       void fetchLogsNow(true);
     }, 3000);
     return () => window.clearInterval(timer);

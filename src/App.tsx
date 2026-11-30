@@ -35,6 +35,7 @@ import {
 } from '@/lib/taskParser';
 import { fetchClusterTelemetry, fetchTelemetryRange } from '@/lib/telemetryApi';
 import { applyTheme, getInitialTheme, type ThemeMode } from '@/lib/theme';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import type {
   A2AMessage,
   A2ATask,
@@ -1423,12 +1424,14 @@ export function App() {
   }
 
   return (
-    <AuthenticatedApp
-      theme={theme}
-      onToggleTheme={handleToggleTheme}
-      authUsername={authUsername}
-      onLogout={handleLogout}
-    />
+    <ErrorBoundary>
+      <AuthenticatedApp
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        authUsername={authUsername}
+        onLogout={handleLogout}
+      />
+    </ErrorBoundary>
   );
 }
 

@@ -605,8 +605,9 @@ export function parseSessionTasks(tasks: A2ATask[]): ParsedSession {
 
           const { text, isError } = stringifyToolResponse(resp);
           if (existing) {
+            // 注意：responseRaw 全仓库无任何读取方（仅 types 定义 + 此处赋值），
+            // 保留它会让每个工具调用的整段原始响应常驻内存，长会话下是纯内存膨胀，故不再赋值。
             existing.responseText = text;
-            existing.responseRaw = resp;
             if (
               existing.timestamp !== undefined &&
               msgTs !== null &&

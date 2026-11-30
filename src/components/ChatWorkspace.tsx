@@ -154,8 +154,6 @@ export function ChatWorkspace({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [reportModalOpen, setReportModalOpen] = useState(false);
-  const [streamClockMs, setStreamClockMs] = useState(0);
-  const [streamDeltaMs, setStreamDeltaMs] = useState(0);
   const [guardStatus, setGuardStatus] = useState<GuardModeStatus>(DEFAULT_GUARD_STATUS);
   const [switchingGuardMode, setSwitchingGuardMode] = useState(false);
   const [guardModeError, setGuardModeError] = useState<string | null>(null);
@@ -164,7 +162,6 @@ export function ChatWorkspace({
   const [archivePolicyOpen, setArchivePolicyOpen] = useState(false);
   const [archiveFeedback, setArchiveFeedback] = useState<string | null>(null);
   const [archiveNowMs, setArchiveNowMs] = useState(() => Date.now());
-  const isBusyStreaming = isStreaming || submittingApproval;
 
   useEffect(() => {
     const id = window.setInterval(() => setArchiveNowMs(Date.now()), 5 * 60_000);
@@ -213,9 +210,14 @@ export function ChatWorkspace({
   useEffect(() => {
     let active = true;
     const syncGuard = () => {
-      void fetchGuardModeStatus().then((st) => {
-        if (active) setGuardStatus(st);
-      });
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void fetchGuardModeStatus()
+        .then((st) => {
+          if (active) setGuardStatus(st);
+        })
+        .catch(() => {
+          // 轮询失败静默忽略，避免 unhandled rejection
+        });
     };
     syncGuard();
     const timer = window.setInterval(syncGuard, 25_000);
@@ -240,16 +242,7 @@ export function ChatWorkspace({
     }
   };
 
-  useEffect(() => {
-    if (!isBusyStreaming) return;
-    const beganAt = Date.now();
-    const id = window.setInterval(() => {
-      const now = Date.now();
-      setStreamClockMs(now);
-      setStreamDeltaMs(now - beganAt);
-    }, 100);
-    return () => window.clearInterval(id);
-  }, [isBusyStreaming]);
+  // 实时秒表已抽到 <LiveTurnStopwatch> 叶子组件，父组件不再持有 100ms 计时状态（消除整树 10fps 重渲染）。
 
   const [todayStartMs, setTodayStartMs] = useState(() => {
     const d = new Date();
@@ -1405,14 +1398,6 @@ export function ChatWorkspace({
                         turn.state === 'working' ||
                         turn.state === 'submitted');
 
-                    const liveTurnMs =
-                      turn.approvalReceipts.length === 0 &&
-                      turn.startedAtMs &&
-                      streamClockMs >= turn.startedAtMs &&
-                      streamClockMs - turn.startedAtMs < 600_000
-                        ? streamClockMs - turn.startedAtMs
-                        : Math.max(100, (turn.durationMs ?? 0) + streamDeltaMs);
-
                     const llmOnlyMs =
                       turn.durationMs !== undefined && turn.toolDurationMs !== undefined
                         ? Math.max(0, turn.durationMs - turn.toolDurationMs)
@@ -1455,7 +1440,13 @@ export function ChatWorkspace({
                               {isTurnRunning ? (
                                 <span className="inline-flex items-center gap-1 rounded-full border border-info-line bg-info-soft px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-info-ink">
                                   <Timer className="h-3 w-3 animate-pulse" />
-                                  <span>推理耗时 {formatDurationMs(liveTurnMs)}</span>
+                                  <span>
+                                    推理耗时{' '}
+                                    <LiveTurnStopwatch
+                                      startedAtMs={turn.startedAtMs}
+                                      durationMs={turn.durationMs}
+                                    />
+                                  </span>
                                 </span>
                               ) : turn.durationMs !== undefined ? (
                                 <span
@@ -1823,4 +1814,27 @@ export function ChatWorkspace({
       />
     </div>
   );
+}
+
+/**
+ * 极小的实时秒表叶子组件：自身持有 100ms 计时器，只重渲染自己这一小块，
+ * 不再把 1826 行的 ChatWorkspace 父组件拖入 10fps 整树重渲染。
+ */
+function LiveTurnStopwatch({
+  startedAtMs,
+  durationMs,
+}: {
+  startedAtMs?: number;
+  durationMs?: number;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 100);
+    return () => window.clearInterval(id);
+  }, []);
+  const elapsed =
+    startedAtMs !== undefined && now - startedAtMs >= 0 && now - startedAtMs < 600_000
+      ? now - startedAtMs
+      : Math.max(100, durationMs ?? 0);
+  return <>{formatDurationMs(elapsed)}</>;
 }

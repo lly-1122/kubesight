@@ -66,7 +66,7 @@ kubesight-ui/
 │   ├── config/brand.ts          # 品牌名称、Agent 角色配置、默认简报 Prompt
 │   ├── lib/                     # kagent A2A、Prometheus、Headlamp Proxy、平滑曲线、耗时解析等
 │   └── types/                   # TypeScript 类型定义
-├── tests/                       # Node 原生单元测试（53 个用例）
+├── tests/                       # Node 单元测试 + 部署护栏测试（mcp-guard / alert-dispatcher）
 ├── deploy/                      # 完整 Kubernetes 部署清单与自动化脚本
 │   ├── install.sh               # K3s / K8s 一键全栈部署脚本（支持无 Key 占位启动）
 │   ├── quick-sync.ps1           # Windows 开发机一键测试、构建与热同步脚本
@@ -125,10 +125,25 @@ cp .env.example .env.local
 # 编辑 .env.local，将 VITE_PROXY_TARGET 指向已部署 KubeSight 的集群地址
 
 npm ci
-npm test      # 运行单元测试
+npm test      # 运行前端单元测试（node --test tests/*.test.ts）
 npm run lint  # 运行 oxlint 代码检查
 npm run dev   # 启动 Vite 热更新开发服务 (http://localhost:5173)
 ```
+
+#### 部署清单护栏测试（mcp-guard / alert-dispatcher）
+
+纯逻辑单测，**无需集群**；仅需 Python 3 + PyYAML（`pip install pyyaml`，与 `tests/test_mcp_guard.py` 一致）：
+
+```bash
+pip install pyyaml
+python -m unittest discover -s tests -p "test_deploy_*.py" -v
+# 或直接：
+python tests/test_deploy_hardening.py
+```
+
+- `tests/test_deploy_hardening.py` 覆盖：`mcp-guard.yaml` 的请求体 **413** 上限、多段 content **聚合截断**、**structuredContent 兜底**、**写工具失败熔断**；`alert-dispatcher.yaml` 的**回填字段清洗**（长度+去控制字符）、**`/drill/trigger` 限流**。
+- 前端逻辑单测：`npm test`（等价 `node --test tests/*.test.ts`）。
+- 既有 `tests/test_mcp_guard.py` 覆盖 mcp-guard 的截断/限流/熔断/深排模式等核心行为。
 
 ---
 

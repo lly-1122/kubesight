@@ -2,6 +2,21 @@ import { formatK8sLogError } from './logTools.ts';
 
 const K8S_PROXY_BASE = '/headlamp/clusters/main';
 
+/** 合并「组件取消信号」与「单次请求超时信号」，任一触发即中止；避免传入 cancel signal 时丢掉超时保护。 */
+function resolveSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeout;
+  const anyFn = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any;
+  if (typeof anyFn === 'function') {
+    return anyFn([signal, timeout]);
+  }
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  timeout.addEventListener('abort', onAbort, { once: true });
+  return ctrl.signal;
+}
+
 export interface K8sObjectMeta {
   name: string;
   namespace?: string;
@@ -166,6 +181,8 @@ export interface ClusterResourcesSnapshot {
   available: boolean;
   fetchedAt: number;
   error?: string;
+  /** 本次拉取失败的资源类别（部分失败时非空）——用于区分“接口挂了”与“确实为空” */
+  degraded?: string[];
 }
 
 export type ClusterResourceTab =
@@ -744,16 +761,25 @@ export function parseClusterDeepLink(path?: string): ClusterDeepLinkTarget {
   return withQueryFilters({ tab: 'pods', namespace: nsQuery });
 }
 
-async function fetchK8sList(apiPath: string): Promise<K8sRawResource[]> {
-  const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, { cache: 'no-store' });
+async function fetchK8sList(
+  apiPath: string,
+  signal?: AbortSignal,
+): Promise<K8sRawResource[]> {
+  const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, {
+    cache: 'no-store',
+    signal: resolveSignal(signal, 10_000),
+  });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
   const json = (await res.json()) as { items?: K8sRawResource[] };
-  return Array.isArray(json.items) ? json.items : [];
+  // 清理 managedFields（体积大、UI 从不依赖）；ConfigMap 的 data 必须保留——详情抽屉 / YAML 视图会读取 raw.data
+  return Array.isArray(json.items)
+    ? json.items.map((it) => stripManagedFields(it) as K8sRawResource)
+    : [];
 }
 
-export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot> {
+export async function fetchClusterResources(signal?: AbortSignal): Promise<ClusterResourcesSnapshot> {
   const [
     podsRes,
     deploysRes,
@@ -767,18 +793,35 @@ export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot>
     eventsRes,
     nsRes,
   ] = await Promise.allSettled([
-    fetchK8sList('/api/v1/pods'),
-    fetchK8sList('/apis/apps/v1/deployments'),
-    fetchK8sList('/apis/apps/v1/statefulsets'),
-    fetchK8sList('/apis/batch/v1/cronjobs'),
-    fetchK8sList('/api/v1/persistentvolumeclaims'),
-    fetchK8sList('/api/v1/configmaps'),
-    fetchK8sList('/api/v1/nodes'),
-    fetchK8sList('/api/v1/services'),
-    fetchK8sList('/apis/networking.k8s.io/v1/ingresses'),
-    fetchK8sList('/api/v1/events'),
-    fetchK8sList('/api/v1/namespaces'),
+    fetchK8sList('/api/v1/pods', signal),
+    fetchK8sList('/apis/apps/v1/deployments', signal),
+    fetchK8sList('/apis/apps/v1/statefulsets', signal),
+    fetchK8sList('/apis/batch/v1/cronjobs', signal),
+    fetchK8sList('/api/v1/persistentvolumeclaims', signal),
+    fetchK8sList('/api/v1/configmaps', signal),
+    fetchK8sList('/api/v1/nodes', signal),
+    fetchK8sList('/api/v1/services', signal),
+    fetchK8sList('/apis/networking.k8s.io/v1/ingresses', signal),
+    fetchK8sList('/api/v1/events', signal),
+    fetchK8sList('/api/v1/namespaces', signal),
   ]);
+
+  const settledGroups: Array<[string, PromiseSettledResult<K8sRawResource[]>]> = [
+    ['pods', podsRes],
+    ['deployments', deploysRes],
+    ['statefulsets', stsRes],
+    ['cronjobs', cjRes],
+    ['persistentvolumeclaims', pvcRes],
+    ['configmaps', cmRes],
+    ['nodes', nodesRes],
+    ['services', svcsRes],
+    ['ingresses', ingsRes],
+    ['events', eventsRes],
+    ['namespaces', nsRes],
+  ];
+  const degraded = settledGroups
+    .filter(([, r]) => r.status === 'rejected')
+    .map(([name]) => name);
 
   const anyOk = [podsRes, deploysRes, nodesRes, nsRes].some((r) => r.status === 'fulfilled');
   if (!anyOk) {
@@ -796,6 +839,7 @@ export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot>
       available: false,
       fetchedAt: Date.now(),
       error: '无法连接集群资源网关 (/headlamp/clusters/main)，请确认 headlamp 服务处于 Running 状态。',
+      degraded,
     };
   }
 
@@ -887,6 +931,7 @@ export async function fetchClusterResources(): Promise<ClusterResourcesSnapshot>
     namespaces,
     available: true,
     fetchedAt: Date.now(),
+    degraded,
   };
 }
 
@@ -895,7 +940,7 @@ export async function fetchK8sSingleResource(
   signal?: AbortSignal,
 ): Promise<{ resource: K8sRawResource | null; notFound: boolean; error?: string }> {
   try {
-    const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, { cache: 'no-store', signal });
+    const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, { cache: 'no-store', signal: resolveSignal(signal, 10_000) });
     if (res.status === 404) {
       return { resource: null, notFound: true };
     }
@@ -933,7 +978,7 @@ export async function fetchPodLogs(
   if (container) params.set('container', container);
   if (previous) params.set('previous', 'true');
   const url = `${K8S_PROXY_BASE}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/log?${params.toString()}`;
-  const res = await fetch(url, { cache: 'no-store', signal });
+  const res = await fetch(url, { cache: 'no-store', signal: resolveSignal(signal, 15_000) });
   const text = await res.text().catch(() => '');
   if (!res.ok) {
     throw new Error(formatK8sLogError(text, res.status, previous));
