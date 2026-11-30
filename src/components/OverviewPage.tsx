@@ -1340,7 +1340,7 @@ export function OverviewPage({
       ];
       return (
         <WidgetErrorBoundary title={title}>
-          <div className="flex h-full w-full items-stretch divide-x divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface">
+          <div className="flex h-full w-full items-center divide-x divide-line-subtle overflow-hidden rounded-xl border border-line-subtle bg-surface">
             {cells.map((c) => {
               const v = c.value;
               const tone =
@@ -1362,12 +1362,12 @@ export function OverviewPage({
               return (
                 <div
                   key={c.label}
-                  className="flex min-w-0 flex-1 items-center gap-1.5 px-3 py-1.5"
+                  className="flex h-full min-w-0 flex-1 items-center justify-center gap-2 px-3"
                   title={`${c.label}：黄 ≥ ${c.warn} · 红 ≥ ${c.crit}（超过阈值柔和变色）`}
                 >
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} />
-                  <span className="truncate text-[12px] text-muted">{c.label}</span>
-                  <span className={`shrink-0 font-semibold tabular-nums ${tone}`}>
+                  <span className="truncate text-[13px] text-muted">{c.label}</span>
+                  <span className={`shrink-0 text-[16px] font-semibold tabular-nums ${tone}`}>
                     {v === null || v === undefined ? '--' : v}
                     <span className="ml-0.5 text-[11px] font-normal text-muted">{c.unit}</span>
                   </span>

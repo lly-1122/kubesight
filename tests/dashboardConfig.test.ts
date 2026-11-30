@@ -101,7 +101,7 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
     assert.equal(added.length, layout.length + 1);
     const last = added[added.length - 1];
     assert.equal(last.i, 'preset:kagent_resources');
-    assert.equal(last.y, 6);
+    assert.equal(last.y, 12);
   });
 
   it('round-trips exported JSON with custom views & custom PromQL widgets cleanly', () => {

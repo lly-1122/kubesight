@@ -1,6 +1,6 @@
 import type { MetricScope, MetricThreshold, MetricUnit, MetricVizType } from './promCustomApi.ts';
 
-export const DASHBOARD_SCHEMA_VERSION = 4;
+export const DASHBOARD_SCHEMA_VERSION = 5;
 export const DASHBOARD_STORAGE_KEY = 'ks-custom-dashboard-v1';
 
 export type BuiltinWidgetId =
@@ -287,12 +287,12 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
 
 export function buildPresetOverviewLayout(): DashboardGridItem[] {
   return [
-    { i: 'builtin:gauges', x: 0, y: 0, w: 4, h: 3, minW: 3, minH: 2 },
-    { i: 'builtin:workloads', x: 4, y: 0, w: 4, h: 3, minW: 3, minH: 2 },
-    { i: 'builtin:namespaces', x: 8, y: 0, w: 4, h: 3, minW: 3, minH: 2 },
-    { i: 'builtin:health_strip', x: 0, y: 3, w: 12, h: 1, minW: 6, minH: 1 },
-    { i: 'builtin:alerts', x: 0, y: 4, w: 6, h: 2, minW: 4, minH: 2 },
-    { i: 'builtin:agents', x: 6, y: 4, w: 6, h: 2, minW: 4, minH: 2 },
+    { i: 'builtin:gauges', x: 0, y: 0, w: 4, h: 6, minW: 3, minH: 3 },
+    { i: 'builtin:workloads', x: 4, y: 0, w: 4, h: 6, minW: 3, minH: 3 },
+    { i: 'builtin:namespaces', x: 8, y: 0, w: 4, h: 6, minW: 3, minH: 3 },
+    { i: 'builtin:health_strip', x: 0, y: 6, w: 12, h: 1, minW: 6, minH: 1 },
+    { i: 'builtin:alerts', x: 0, y: 7, w: 6, h: 5, minW: 4, minH: 3 },
+    { i: 'builtin:agents', x: 6, y: 7, w: 6, h: 5, minW: 4, minH: 3 },
   ];
 }
 
