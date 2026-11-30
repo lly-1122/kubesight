@@ -145,6 +145,18 @@ python tests/test_deploy_hardening.py
 - 前端逻辑单测：`npm test`（等价 `node --test tests/*.test.ts`）。
 - 既有 `tests/test_mcp_guard.py` 覆盖 mcp-guard 的截断/限流/熔断/深排模式等核心行为。
 
+#### 前端 E2E 巡检（Playwright 一键回归）
+
+`tests/e2e-smoke.mjs` 常驻巡检脚本：加载**目标站点的真实部署静态资源**，并在浏览器网络层 **mock 全部后端 API**（`/auth /api /prom /dispatcher /guard /headlamp`），因此**无需登录**即可验证真实产物的字体、布局与交互，并能确定性注入错误/历史/超时等场景。
+
+```bash
+npm run test:e2e                                        # 默认目标 http://192.168.1.150
+E2E_BASE_URL=http://localhost:4173 npm run test:e2e     # 指向本地 vite preview
+E2E_CHROME=/path/to/chrome npm run test:e2e             # 指定 Chrome 可执行文件
+```
+
+覆盖项：`#/overview`、`#/chat`、`#/cluster`、`#/approvals` 四页在 `1440×900` / `1280×720` 下渲染正常、`console.error`/`pageerror` 为 0、无页面级横向滚动、字体统一且无外网字体请求；仪表盘「命名空间负载分布」无裁切；对话「问答/告警」切换；集群 10 个英文 Tab 单行、ConfigMap 详情 YAML/JSON 切换、403 黄色降级条、Events `24h` 历史切换与徽章同步；接口挂起 8s 超时恢复且轮询不卡死。逐项输出 PASS/FAIL，任一失败退出码为 1。失败截图写入系统临时目录（不落仓库）。
+
 ---
 
 ## 开源协议

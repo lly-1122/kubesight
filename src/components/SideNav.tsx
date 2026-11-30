@@ -215,7 +215,7 @@ export function SideNav({
           >
             <span className="flex min-w-0 items-center gap-2 truncate">
               <Search className="h-3.5 w-3.5 shrink-0 text-muted transition-colors group-hover:text-ink" />
-              <span className="truncate">搜索会话与功能…</span>
+              <span className="truncate">全局搜索</span>
             </span>
             <kbd className="shrink-0 rounded border border-line-subtle bg-well px-1.5 py-px font-mono text-[10px] text-muted">
               Ctrl K

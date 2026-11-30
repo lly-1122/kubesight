@@ -739,7 +739,7 @@ export function ClusterResourcesPage({
       label: 'Events',
       fullTitle: 'Events 集群事件',
       icon: Bell,
-      count: snapshot.events.length,
+      count: eventsMode === 'live' ? snapshot.events.length : archivedEvents.length,
       warnCount: warningEventsCount,
     },
     {

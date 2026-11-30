@@ -1152,7 +1152,7 @@ export function OverviewPage({
             {...probeProps}
           >
             <div className="flex h-full flex-col justify-between p-4">
-              <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="min-h-0 flex-1 overflow-hidden">
                 <div className="mb-2 flex items-center justify-between">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
                     <Layers className="h-3.5 w-3.5 text-muted" />
@@ -1166,8 +1166,8 @@ export function OverviewPage({
                     {isLoadingTelemetry ? '加载分布中...' : '暂无命名空间数据'}
                   </div>
                 ) : (
-                  <div className="space-y-1">
-                    {telemetry.namespacePods.slice(0, 4).map((ns) => {
+                  <div className="space-y-0.5">
+                    {telemetry.namespacePods.slice(0, 3).map((ns) => {
                       const w = Math.max(6, (ns.count / maxNsCount) * 100);
                       return (
                         <button
@@ -1179,7 +1179,7 @@ export function OverviewPage({
                             )
                           }
                           title={`查看 ${ns.namespace} 命名空间 Pod`}
-                          className="ks-tap group block w-full space-y-1 rounded-lg px-2 py-1 text-left transition-colors hover:bg-chip"
+                          className="ks-tap group block w-full space-y-0.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-chip"
                         >
                           <div className="flex items-center justify-between text-[11.5px]">
                             <span className="truncate font-mono text-ink-2 transition-colors group-hover:text-ink">

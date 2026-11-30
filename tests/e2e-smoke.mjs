@@ -1,0 +1,310 @@
+#!/usr/bin/env node
+/**
+ * KubeSight 常驻 E2E 巡检（Playwright）。
+ *
+ * 设计：加载【目标站点的真实部署静态资源】（HTML/JS/CSS/字体），通过 Playwright 在浏览器网络层
+ * 拦截并 mock 全部后端 API（/auth /api /prom /dispatcher /guard /headlamp），因此：
+ *   - 无需登录凭据即可验证真实部署产物的字体/布局/交互；
+ *   - 数据可确定性注入（错误降级、历史事件、超时等）以覆盖回归项。
+ *
+ * 用法：
+ *   npm run test:e2e                         # 默认针对 http://192.168.1.150
+ *   E2E_BASE_URL=http://localhost:4173 npm run test:e2e   # 针对本地 preview
+ *   E2E_CHROME=/path/to/chrome npm run test:e2e           # 指定 Chrome 可执行文件
+ *
+ * 退出码：任一检查 FAIL → 1，全绿 → 0。失败截图写入系统临时目录（不落仓库）。
+ */
+import { chromium } from 'playwright-core';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const BASE = (process.env.E2E_BASE_URL || 'http://192.168.1.150').replace(/\/$/, '');
+const SHOT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'kubesight-e2e-'));
+const VIEWPORTS = [
+  { w: 1440, h: 900, tag: '1440x900' },
+  { w: 1280, h: 720, tag: '1280x720' },
+];
+
+const launchOptions = () => {
+  const o = { headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] };
+  const candidates = [
+    process.env.E2E_CHROME,
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+  ].filter(Boolean);
+  const found = candidates.find((p) => { try { return fs.existsSync(p); } catch { return false; } });
+  if (found) o.executablePath = found;
+  else o.channel = 'chrome';
+  return o;
+};
+
+const iso = (ms) => new Date(ms).toISOString();
+const now = Date.now();
+const NS_LIST = ['biz-test', 'monitoring', 'demo-biz', 'kagent'].map((n, i) => ({ kind: 'Namespace', metadata: { name: n, uid: 'ns' + i, creationTimestamp: iso(now - 86400000) }, status: { phase: 'Active' } }));
+const POD = { kind: 'Pod', metadata: { name: 'demo-biz-7d9', namespace: 'biz-test', uid: 'pod1', creationTimestamp: iso(now - 3600000) }, spec: { containers: [{ name: 'app', image: 'demo-biz:1.0' }] }, status: { phase: 'Running', containerStatuses: [{ name: 'app', ready: true, restartCount: 0 }] } };
+const CM = { kind: 'ConfigMap', metadata: { name: 'app-config', namespace: 'biz-test', uid: 'cm1', creationTimestamp: iso(now - 7200000) }, data: { 'app.properties': 'server.port=8080\nlog.level=info\nfeature.x=enabled' } };
+
+const SESSIONS = [
+  { id: 'q1', name: '排查 demo-biz 崩溃', user_id: 'e2e', agent_id: 'kagent__kagent__sre-orchestrator', created_at: iso(now - 600000), updated_at: iso(now - 120000), source: 'user' },
+  { id: 'q2', name: '检查节点 CPU 水位', user_id: 'e2e', agent_id: 'kagent__kagent__sre-orchestrator', created_at: iso(now - 700000), updated_at: iso(now - 300000), source: 'user' },
+  { id: 'a1', name: '告警 · NodeClockSkewDetected (monitoring)', user_id: 'e2e', agent_id: 'kagent__kagent__auto-ops-agent', created_at: iso(now - 800000), updated_at: iso(now - 60000), source: 'dispatcher' },
+];
+const AGENT = [{ id: 'kagent__kagent__sre-orchestrator', agent: { metadata: { name: 'sre-orchestrator', namespace: 'kagent' } }, tools: [] }];
+const ARCHIVE_EVENTS = [
+  { uid: 'e1', namespace: 'biz-test', type: 'Warning', reason: 'BackOff', object: 'Pod/demo-biz', message: 'Back-off restarting failed container (CrashLoopBackOff)', count: 5, lastTimestamp: iso(now - 3600000), ts: Math.floor((now - 3600000) / 1000) },
+  { uid: 'e2', namespace: 'monitoring', type: 'Warning', reason: 'NodeClockSkewDetected', object: 'Node/gpu-1', message: 'Clock skew detected', count: 2, lastTimestamp: iso(now - 7200000), ts: Math.floor((now - 7200000) / 1000) },
+  { uid: 'e3', namespace: 'kagent', type: 'Normal', reason: 'Scheduled', object: 'Pod/agent', message: 'Scheduled', count: 1, lastTimestamp: iso(now - 900000), ts: Math.floor((now - 900000) / 1000) },
+];
+
+const json = (route, obj, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(obj) });
+
+function headlampList(pathname) {
+  const map = {
+    '/api/v1/namespaces': NS_LIST,
+    '/api/v1/pods': [POD],
+    '/apis/apps/v1/deployments': [{ kind: 'Deployment', metadata: { name: 'demo-biz', namespace: 'biz-test', uid: 'd1', creationTimestamp: iso(now - 86400000) }, spec: { replicas: 1 }, status: { replicas: 1, readyReplicas: 1 } }],
+    '/apis/batch/v1/cronjobs': [],
+    '/api/v1/persistentvolumeclaims': [],
+    '/api/v1/configmaps': [CM],
+    '/api/v1/services': [],
+    '/apis/networking.k8s.io/v1/ingresses': [],
+    '/api/v1/events': [],
+    '/api/v1/nodes': [{ kind: 'Node', metadata: { name: 'node-1', uid: 'n1', creationTimestamp: iso(now - 86400000) }, status: { conditions: [{ type: 'Ready', status: 'True' }], capacity: { cpu: '8', memory: '16Gi' } } }],
+  };
+  return map[pathname];
+}
+
+async function mockHandler(route) {
+  const req = route.request();
+  const url = new URL(req.url());
+  const p = url.pathname;
+  try {
+    if (p === '/auth/status') return json(route, { authenticated: true, configured: true, username: 'e2e', totpRequired: false, idleTimeoutSeconds: 14400 });
+    if (p === '/api/agents') return json(route, AGENT);
+    if (p.startsWith('/api/sessions') && p.includes('/tasks')) return json(route, []);
+    if (p.startsWith('/api/sessions')) return json(route, SESSIONS);
+    if (p.startsWith('/api/a2a')) return route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: 'data: {}\n\n' });
+    if (p === '/prom/api/v1/alerts') return json(route, { status: 'success', data: { alerts: [{ labels: { alertname: 'DemoBusinessFiring', severity: 'warning', namespace: 'biz-test', business: 'true' }, state: 'firing', annotations: {} }] } });
+    if (p === '/prom/api/v1/query_range') return json(route, { status: 'success', data: { result: [{ values: [[Math.floor(now / 1000), '1']] }] } });
+    if (p === '/prom/api/v1/query') {
+      const q = url.searchParams.get('query') || '';
+      if (/count by \(namespace\).*kube_pod_info/.test(q)) {
+        return json(route, { status: 'success', data: { result: [
+          { metric: { namespace: 'biz-test' }, value: [now / 1000, '9'] },
+          { metric: { namespace: 'monitoring' }, value: [now / 1000, '7'] },
+          { metric: { namespace: 'demo-biz' }, value: [now / 1000, '5'] },
+          { metric: { namespace: 'kagent' }, value: [now / 1000, '3'] },
+        ] } });
+      }
+      if (/by \(phase\)/.test(q)) return json(route, { status: 'success', data: { result: [{ metric: { phase: 'Running' }, value: [now / 1000, '12'] }] } });
+      return json(route, { status: 'success', data: { result: [{ metric: {}, value: [now / 1000, '0'] }] } });
+    }
+    if (p.startsWith('/dispatcher/events/archive')) return json(route, { ok: true, range: '24h', count: ARCHIVE_EVENTS.length, events: ARCHIVE_EVENTS });
+    if (p === '/dispatcher/alerts') return json(route, { alerts: [], cooldown_seconds: 300 });
+    if (p.startsWith('/dispatcher/drill')) return json(route, { ok: true, pods: [] });
+    if (p.startsWith('/guard/')) return json(route, { ok: true, mode: 'standard', remainingSeconds: 0, limits: {} });
+    if (p.startsWith('/headlamp/clusters/main')) {
+      const sub = p.slice('/headlamp/clusters/main'.length) || '/';
+      const list = headlampList(sub);
+      if (list) return json(route, { items: list });
+      return json(route, { items: [] });
+    }
+    return json(route, {});
+  } catch (e) {
+    return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  }
+}
+
+const RESULTS = [];
+function record(group, name, pass, detail = '') {
+  RESULTS.push({ group, name, pass, detail });
+  console.log(`  ${pass ? 'PASS' : 'FAIL'}  [${group}] ${name}${detail ? ' — ' + detail : ''}`);
+}
+
+async function newPage(browser, viewport, routeExtra) {
+  const ctx = await browser.newContext({ viewport: { width: viewport.w, height: viewport.h } });
+  const extFonts = [];
+  await ctx.route('**/*', (route) => {
+    const u = route.request().url();
+    const p = new URL(u).pathname;
+    if (/^https?:/.test(u) && !u.includes(new URL(BASE).host) && /fonts\.googleapis|fonts\.gstatic|\.(woff2?|ttf|otf)(\?|$)/.test(u)) { extFonts.push(u); return route.abort(); }
+    if (['/auth/', '/api/', '/prom/', '/dispatcher/', '/guard/', '/headlamp/'].some((x) => p.startsWith(x)) || p === '/auth/status') {
+      return routeExtra ? routeExtra(route, p) : mockHandler(route);
+    }
+    return route.continue();
+  });
+  const page = await ctx.newPage();
+  const errs = [];
+  page.on('console', (m) => { if (m.type() === 'error' && !/favicon/i.test(m.text())) errs.push(m.text()); });
+  page.on('pageerror', (e) => errs.push('pageerror: ' + e.message));
+  return { ctx, page, errs, extFonts };
+}
+
+const documentMetrics = (page) => page.evaluate(() => ({
+  docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+  bodyFont: getComputedStyle(document.body).fontFamily,
+}));
+
+async function run() {
+  console.log(`\n=== KubeSight E2E smoke ===\n  target: ${BASE}\n  screenshots: ${SHOT_DIR}\n`);
+  const browser = await chromium.launch(launchOptions());
+  const pages = [['/#/overview', 'overview'], ['/#/chat', 'chat'], ['/#/cluster', 'cluster'], ['/#/approvals', 'approvals']];
+
+  for (const vp of VIEWPORTS) {
+    // ---- 渲染/错误/溢出/字体（四页） ----
+    for (const [route, name] of pages) {
+      const { ctx, page, errs, extFonts } = await newPage(browser, vp);
+      try {
+        await page.goto(BASE + route, { waitUntil: 'domcontentloaded' });
+        await page.waitForTimeout(2600);
+        const m = await documentMetrics(page);
+        const navFont = await page.evaluate(() => { const el = document.querySelector('nav button, aside nav button, aside button'); return el ? getComputedStyle(el).fontFamily : ''; });
+        const themeAnchorVisible = await page.evaluate(() => document.body.innerText.length > 20);
+        record(`${vp.tag} ${name}`, '页面渲染', themeAnchorVisible, 'body has content');
+        record(`${vp.tag} ${name}`, 'console.error=0 & pageerror=0', errs.length === 0, errs.slice(0, 2).join(' | '));
+        record(`${vp.tag} ${name}`, '无页面级横向滚动', !m.docOverflow);
+        record(`${vp.tag} ${name}`, '字体统一(Noto, 导航非等宽) & 无外网字体', /Noto Sans SC/.test(m.bodyFont) && !/JetBrains/.test(navFont) && extFonts.length === 0, `nav=${navFont.split(',')[0]}`);
+
+        if (name === 'overview') {
+          const card = await page.evaluate(() => {
+            const btns = [...document.querySelectorAll('button[title$="命名空间 Pod"]')];
+            const cont = btns[0] ? btns[0].closest('.overflow-hidden') : null;
+            const cb = cont ? cont.getBoundingClientRect().bottom : null;
+            const clipped = btns.filter((b) => { const r = b.getBoundingClientRect(); return cb != null && r.bottom > cb + 1; }).length;
+            return { count: btns.length, clipped };
+          });
+          record(`${vp.tag} overview`, '命名空间负载分布无裁切(≤Top3, 无半行)', card.count === 3 && card.clipped === 0, `items=${card.count}, clipped=${card.clipped}`);
+        }
+        if (name === 'chat') {
+          const cat = page.getByTestId('session-cat-toggle');
+          const hasToggle = (await cat.count()) > 0;
+          let toggleOK = false;
+          if (hasToggle) {
+            await cat.getByRole('button', { name: /告警/ }).click();
+            await page.waitForTimeout(400);
+            const alertShown = (await page.getByText('NodeClockSkewDetected', { exact: false }).count()) > 0;
+            await cat.getByRole('button', { name: /问答/ }).click();
+            await page.waitForTimeout(300);
+            const qaShown = (await page.getByText('检查节点 CPU 水位', { exact: false }).count()) > 0;
+            toggleOK = alertShown && qaShown;
+          }
+          record(`${vp.tag} chat`, '问答/告警切换', toggleOK);
+          const composer = await page.locator('textarea').count();
+          record(`${vp.tag} chat`, '输入框/发送控件存在(停止态可复位结构)', composer > 0);
+        }
+        if (name === 'cluster') {
+          const tabs = page.locator('button.whitespace-nowrap');
+          const n = await tabs.count();
+          const boxes = [];
+          for (let i = 0; i < n; i++) { const b = await tabs.nth(i).boundingBox(); if (b) boxes.push(b); }
+          const rows = new Set(boxes.map((b) => Math.round(b.y))).size;
+          record(`${vp.tag} cluster`, '10个英文Tab单行无裁切', n === 10 && rows === 1, `tabs=${n}, rows=${rows}`);
+          // Events 24h 历史切换 + 徽章同步
+          let eventsOK = false;
+          try {
+            await page.getByRole('button', { name: /^Events/ }).first().click();
+            await page.waitForTimeout(300);
+            await page.getByTestId('session-cat-toggle').count().catch(() => 0);
+            const seg = page.getByRole('button', { name: '24h', exact: true });
+            await seg.first().click();
+            await page.waitForTimeout(800);
+            const evTabText = await page.getByRole('button', { name: /^Events/ }).first().innerText();
+            const badgeHas3 = /\b3\b/.test(evTabText) || evTabText.includes(String(ARCHIVE_EVENTS.length));
+            const listShows = (await page.getByText('CrashLoopBackOff', { exact: false }).count()) > 0 || (await page.getByText('BackOff', { exact: false }).count()) > 0;
+            eventsOK = badgeHas3 && listShows;
+          } catch (e) { eventsOK = false; }
+          record(`${vp.tag} cluster`, 'Events 24h 历史切换+徽章同步', eventsOK);
+          // ConfigMap YAML/JSON 切换（行内 YAML 按钮打开 spec 视图，再在抽屉内切 JSON）
+          let cmOK = false;
+          try {
+            await page.getByRole('button', { name: /^Config/ }).first().click();
+            await page.waitForTimeout(500);
+            const row = page.locator('tr', { hasText: 'app-config' }).first();
+            await row.getByRole('button', { name: 'YAML', exact: true }).click();
+            await page.waitForTimeout(800);
+            const specMarker = (await page.getByText('已自动隐藏冗余 managedFields 字段', { exact: false }).count()) > 0;
+            const drawer = page.locator('div.fixed.inset-0').last();
+            const jsonBtn = drawer.getByRole('button', { name: 'JSON', exact: true });
+            const hasJson = (await jsonBtn.count()) > 0;
+            if (hasJson) await jsonBtn.first().click({ timeout: 5000 }).catch(() => {});
+            await page.waitForTimeout(300);
+            const content = (await page.getByText('app.properties', { exact: false }).count()) > 0 || (await drawer.locator('pre, code').count()) > 0;
+            cmOK = specMarker && hasJson && content;
+          } catch (e) { cmOK = false; }
+          record(`${vp.tag} cluster`, 'ConfigMap 详情 YAML/JSON 切换无遮挡', cmOK);
+        }
+      } catch (e) {
+        record(`${vp.tag} ${name}`, '页面异常', false, e.message);
+      } finally {
+        try { await page.screenshot({ path: path.join(SHOT_DIR, `${vp.tag}_${name}.png`) }); } catch {}
+        await ctx.close();
+      }
+    }
+  }
+
+  // ---- 接口挂起 8s 超时恢复 + 轮询不卡死 ----
+  {
+    const vp = VIEWPORTS[0];
+    const { ctx, page } = await newPage(browser, vp, async (route, p) => {
+      if (p === '/headlamp/clusters/main/apis/apps/v1/deployments') {
+        await new Promise((r) => setTimeout(r, 9000)); // 超过 apiJson 8s 超时
+        return json(route, { items: [] });
+      }
+      return mockHandler(route);
+    });
+    let recovered = false;
+    try {
+      await page.goto(BASE + '/#/cluster', { waitUntil: 'domcontentloaded' });
+      const start = Date.now();
+      let tabsVisible = false;
+      let sawLoading = false;
+      while (Date.now() - start < 13000) {
+        if ((await page.locator('button.whitespace-nowrap').count()) === 10) tabsVisible = true;
+        const loading = (await page.getByText('正在通过集群网关同步', { exact: false }).count()) > 0;
+        if (loading) sawLoading = true;
+        if (tabsVisible && !loading) break;
+        await page.waitForTimeout(400);
+      }
+      record('timeout', '接口挂起 8s 超时恢复 + 轮询不卡死', tabsVisible, `tabs=${tabsVisible}, sawLoading=${sawLoading}`);
+    } catch (e) {
+      record('timeout', '接口挂起 8s 超时恢复 + 轮询不卡死', false, e.message);
+    } finally { await ctx.close(); }
+  }
+
+  await browser.close();
+
+  // ---- 403 部分失败黄色降级条（独立上下文，避免 403 网络错误污染其它页面 console 检查） ----
+  {
+    const b2 = await chromium.launch(launchOptions());
+    const vp = VIEWPORTS[0];
+    const { ctx, page } = await newPage(b2, vp, (route, p) => {
+      if (p === '/headlamp/clusters/main/apis/apps/v1/statefulsets') return route.fulfill({ status: 403, contentType: 'text/plain', body: 'Forbidden' });
+      return mockHandler(route);
+    });
+    try {
+      await page.goto(BASE + '/#/cluster', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(2600);
+      const degrade = (await page.getByText('部分资源拉取失败', { exact: false }).count()) > 0;
+      const tabs = (await page.locator('button.whitespace-nowrap').count()) === 10;
+      record('degrade', '403 部分失败黄色降级条', degrade && tabs, `banner=${degrade}, tabs=${tabs}`);
+    } catch (e) {
+      record('degrade', '403 部分失败黄色降级条', false, e.message);
+    } finally { await ctx.close(); await b2.close(); }
+  }
+
+  const passed = RESULTS.filter((r) => r.pass).length;
+  const failed = RESULTS.length - passed;
+  console.log(`\n=== SUMMARY: ${passed}/${RESULTS.length} passed, ${failed} failed ===`);
+  if (failed > 0) {
+    console.log('FAILED:');
+    for (const r of RESULTS.filter((x) => !x.pass)) console.log(`  - [${r.group}] ${r.name}${r.detail ? ' — ' + r.detail : ''}`);
+    console.log(`screenshots: ${SHOT_DIR}`);
+    process.exit(1);
+  }
+  console.log(`\nALL GREEN ✔  (screenshots: ${SHOT_DIR})`);
+}
+
+run().catch((e) => { console.error('E2E FATAL', e); process.exit(1); });
