@@ -1,0 +1,29 @@
+# PrometheusRule for automatic business workload anomaly detection.
+# Adjust the `namespace` regex below to monitor your own business namespaces.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: business-anomaly-rules
+  namespace: monitoring
+  labels:
+    release: kube-prom
+spec:
+  groups:
+    - name: business.anomaly.rules
+      rules:
+        - alert: BusinessPodCrashLooping
+          expr: max_over_time(kube_pod_container_status_waiting_reason{namespace=~"biz-test",reason=~"CrashLoopBackOff|ImagePullBackOff|ErrImagePull"}[2m]) == 1
+          for: 30s
+          labels:
+            severity: critical
+          annotations:
+            summary: "业务 Pod {{ $labels.namespace }}/{{ $labels.pod }} 处于异常等待状态 ({{ $labels.reason }})"
+            description: "容器 {{ $labels.container }} 持续异常超过 30 秒，请立即取证并给出修复方案。"
+        - alert: BusinessPodOOMKilled
+          expr: max_over_time(kube_pod_container_status_last_terminated_reason{namespace=~"biz-test",reason="OOMKilled"}[5m]) == 1
+          for: 15s
+          labels:
+            severity: warning
+          annotations:
+            summary: "业务 Pod {{ $labels.namespace }}/{{ $labels.pod }} 发生 OOMKilled"
+            description: "容器 {{ $labels.container }} 因内存超限被终止，请检查内存配置与日志。"

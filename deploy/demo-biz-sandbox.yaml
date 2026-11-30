@@ -1,0 +1,36 @@
+# Optional Fault Drill Sandbox workload (used by KubeSight's built-in "故障演练沙盒")
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: biz-test
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-biz
+  namespace: biz-test
+  labels:
+    app: demo-biz
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-biz
+  template:
+    metadata:
+      labels:
+        app: demo-biz
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 128Mi

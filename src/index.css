@@ -1,0 +1,394 @@
+@import "tailwindcss";
+@import "react-grid-layout/css/styles.css";
+
+@theme inline {
+  --color-canvas: var(--ks-canvas);
+  --color-nav: var(--ks-nav);
+  --color-sidebar: var(--ks-sidebar);
+  --color-surface: var(--ks-surface);
+  --color-surface-hover: var(--ks-surface-hover);
+  --color-elevated: var(--ks-elevated);
+  --color-well: var(--ks-well);
+  --color-code: var(--ks-code-bg);
+  --color-chip: var(--ks-chip);
+  --color-chip-hover: var(--ks-chip-hover);
+  --color-chip-active: var(--ks-chip-active);
+
+  --color-line-subtle: var(--ks-border-subtle);
+  --color-line: var(--ks-border);
+  --color-line-strong: var(--ks-border-strong);
+
+  --color-ink: var(--ks-ink);
+  --color-ink-2: var(--ks-ink-2);
+  --color-muted: var(--ks-muted);
+
+  --color-cta: var(--ks-cta);
+  --color-cta-hover: var(--ks-cta-hover);
+  --color-cta-fg: var(--ks-cta-fg);
+
+  --color-ok: var(--ks-ok);
+  --color-ok-ink: var(--ks-ok-ink);
+  --color-ok-soft: var(--ks-ok-soft);
+  --color-ok-line: var(--ks-ok-line);
+  --color-ok-solid: var(--ks-ok-solid);
+  --color-ok-solid-hover: var(--ks-ok-solid-hover);
+
+  --color-warn: var(--ks-warn);
+  --color-warn-ink: var(--ks-warn-ink);
+  --color-warn-soft: var(--ks-warn-soft);
+  --color-warn-line: var(--ks-warn-line);
+
+  --color-err: var(--ks-err);
+  --color-err-ink: var(--ks-err-ink);
+  --color-err-soft: var(--ks-err-soft);
+  --color-err-line: var(--ks-err-line);
+
+  --color-info: var(--ks-info);
+  --color-info-ink: var(--ks-info-ink);
+  --color-info-soft: var(--ks-info-soft);
+  --color-info-line: var(--ks-info-line);
+
+  --color-chart-1: var(--ks-chart-1);
+  --color-chart-2: var(--ks-chart-2);
+  --color-chart-3: var(--ks-chart-3);
+}
+
+@layer base {
+  /* Default: Crisp Daylight White Theme (Linear / Vercel Light) */
+  :root,
+  [data-theme="light"] {
+    --font-sans: "Plus Jakarta Sans Variable", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono Variable", "Cascadia Mono", "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --ks-canvas: #f6f7f9;
+    --ks-nav: rgba(255, 255, 255, 0.86);
+    --ks-sidebar: #f0f2f5;
+    --ks-surface: #ffffff;
+    --ks-surface-hover: #fafbfd;
+    --ks-elevated: #ffffff;
+    --ks-well: #f2f4f7;
+    --ks-code-bg: #f4f6f9;
+
+    --ks-chip: rgba(15, 23, 42, 0.045);
+    --ks-chip-hover: rgba(15, 23, 42, 0.08);
+    --ks-chip-active: rgba(15, 23, 42, 0.095);
+
+    --ks-border-subtle: rgba(15, 23, 42, 0.075);
+    --ks-border: rgba(15, 23, 42, 0.115);
+    --ks-border-strong: rgba(15, 23, 42, 0.22);
+
+    --ks-ink: #0f131a;
+    --ks-ink-2: #3b4454;
+    --ks-muted: #5c6576;
+
+    --ks-cta: #111318;
+    --ks-cta-hover: #262a33;
+    --ks-cta-fg: #ffffff;
+
+    --ks-ok: #10b981;
+    --ks-ok-ink: #047857;
+    --ks-ok-soft: rgba(16, 185, 129, 0.10);
+    --ks-ok-line: rgba(16, 185, 129, 0.28);
+    --ks-ok-solid: #059669;
+    --ks-ok-solid-hover: #047857;
+
+    --ks-warn: #d97706;
+    --ks-warn-ink: #b45309;
+    --ks-warn-soft: rgba(217, 119, 6, 0.10);
+    --ks-warn-line: rgba(217, 119, 6, 0.28);
+
+    --ks-err: #e11d48;
+    --ks-err-ink: #be123c;
+    --ks-err-soft: rgba(225, 29, 72, 0.09);
+    --ks-err-line: rgba(225, 29, 72, 0.26);
+
+    --ks-info: #2563eb;
+    --ks-info-ink: #1d4ed8;
+    --ks-info-soft: rgba(37, 99, 235, 0.09);
+    --ks-info-line: rgba(37, 99, 235, 0.24);
+
+    --ks-chart-1: #2563eb;
+    --ks-chart-2: #7c3aed;
+    --ks-chart-3: #0891b2;
+    --ks-chart-grid: rgba(15, 23, 42, 0.065);
+    --ks-track: rgba(15, 23, 42, 0.08);
+
+    --ks-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 0 0 1px rgba(15, 23, 42, 0.06);
+    --ks-card-shadow-hover: 0 6px 16px -6px rgba(15, 23, 42, 0.10), 0 0 0 1px rgba(15, 23, 42, 0.14);
+    --ks-modal-shadow: 0 24px 60px -12px rgba(15, 23, 42, 0.22);
+    --ks-scrollbar: rgba(15, 23, 42, 0.16);
+    --ks-scrollbar-hover: rgba(15, 23, 42, 0.28);
+
+    color-scheme: light;
+  }
+
+  /* Obsidian Graphite Dark Theme */
+  html.dark,
+  [data-theme="dark"] {
+    --ks-canvas: #09090b;
+    --ks-nav: rgba(9, 9, 11, 0.88);
+    --ks-sidebar: #0d0d10;
+    --ks-surface: #121216;
+    --ks-surface-hover: #17171d;
+    --ks-elevated: #18181f;
+    --ks-well: #0c0c0f;
+    --ks-code-bg: #0d0d11;
+
+    --ks-chip: rgba(255, 255, 255, 0.05);
+    --ks-chip-hover: rgba(255, 255, 255, 0.085);
+    --ks-chip-active: rgba(255, 255, 255, 0.105);
+
+    --ks-border-subtle: rgba(255, 255, 255, 0.08);
+    --ks-border: rgba(255, 255, 255, 0.115);
+    --ks-border-strong: rgba(255, 255, 255, 0.22);
+
+    --ks-ink: #f4f5f8;
+    --ks-ink-2: #c2c5d3;
+    --ks-muted: #9397a8;
+
+    --ks-cta: #f0f0f3;
+    --ks-cta-hover: #ffffff;
+    --ks-cta-fg: #09090b;
+
+    --ks-ok: #3ecf8e;
+    --ks-ok-ink: #6ee7b7;
+    --ks-ok-soft: rgba(62, 207, 142, 0.12);
+    --ks-ok-line: rgba(62, 207, 142, 0.28);
+    --ks-ok-solid: #1f8a60;
+    --ks-ok-solid-hover: #259e6e;
+
+    --ks-warn: #e5a93c;
+    --ks-warn-ink: #f2c777;
+    --ks-warn-soft: rgba(229, 169, 60, 0.12);
+    --ks-warn-line: rgba(229, 169, 60, 0.30);
+
+    --ks-err: #e55353;
+    --ks-err-ink: #f5a3a3;
+    --ks-err-soft: rgba(229, 83, 83, 0.12);
+    --ks-err-line: rgba(229, 83, 83, 0.30);
+
+    --ks-info: #60a5fa;
+    --ks-info-ink: #93c5fd;
+    --ks-info-soft: rgba(96, 165, 250, 0.13);
+    --ks-info-line: rgba(96, 165, 250, 0.28);
+
+    --ks-chart-1: #60a5fa;
+    --ks-chart-2: #a78bfa;
+    --ks-chart-3: #22d3ee;
+    --ks-chart-grid: rgba(255, 255, 255, 0.065);
+    --ks-track: rgba(255, 255, 255, 0.08);
+
+    --ks-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.048), 0 1px 2px rgba(0, 0, 0, 0.35);
+    --ks-card-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 20px -10px rgba(0, 0, 0, 0.65);
+    --ks-modal-shadow: 0 24px 64px -12px rgba(0, 0, 0, 0.85);
+    --ks-scrollbar: rgba(255, 255, 255, 0.13);
+    --ks-scrollbar-hover: rgba(255, 255, 255, 0.25);
+
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--ks-canvas);
+    color: var(--ks-ink);
+    font-family: var(--font-sans);
+    font-weight: 450;
+    font-optical-sizing: auto;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: auto;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-weight: 450;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .ks-card {
+    background-color: var(--ks-surface);
+    border: 1px solid var(--ks-border-subtle);
+    box-shadow: var(--ks-card-shadow);
+    transition:
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 160ms ease,
+      border-color 160ms ease,
+      box-shadow 180ms ease;
+  }
+
+  .ks-dash-card {
+    background-color: var(--ks-surface);
+    border: 1px solid var(--ks-border-subtle);
+    box-shadow: var(--ks-card-shadow);
+    transition:
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 160ms ease,
+      border-color 160ms ease,
+      box-shadow 180ms ease;
+  }
+
+  .ks-dash-card:hover {
+    border-color: var(--ks-border);
+    box-shadow: var(--ks-card-shadow-hover);
+    transform: translateY(-1px);
+  }
+
+  .ks-card-interactive {
+    background-color: var(--ks-surface);
+    border: 1px solid var(--ks-border-subtle);
+    box-shadow: var(--ks-card-shadow);
+    transition:
+      transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 150ms ease,
+      border-color 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  .ks-card-interactive:hover {
+    background-color: var(--ks-surface-hover);
+    border-color: var(--ks-border-strong);
+    box-shadow: var(--ks-card-shadow-hover);
+    transform: translateY(-1px);
+  }
+
+  .ks-card-interactive:active:not(:disabled) {
+    transform: translateY(0) scale(0.992);
+  }
+
+  .ks-tap {
+    transition:
+      transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .ks-tap:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .ks-modal-panel {
+    box-shadow: var(--ks-modal-shadow);
+    animation: ks-pop 170ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+}
+
+html[data-theme-switching],
+html[data-theme-switching] *,
+html[data-theme-switching] *::before,
+html[data-theme-switching] *::after {
+  transition: none !important;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ks-scrollbar);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ks-scrollbar-hover);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes subtle-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ks-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.975) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes ks-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.ks-refresh-bar {
+  animation: ks-shimmer 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-fade-in {
+  animation: subtle-fade-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* React Grid Layout overrides aligned with KubeSight light/dark design tokens */
+.ks-rgl-grid .react-grid-item {
+  transition-duration: 180ms;
+}
+
+.ks-rgl-grid .react-grid-item.react-grid-placeholder {
+  background: var(--ks-chart-1);
+  opacity: 0.14;
+  border: 1.5px dashed var(--ks-chart-1);
+  border-radius: 12px;
+}
+
+.ks-rgl-grid .react-grid-item > .react-resizable-handle.react-resizable-handle-se {
+  width: 22px;
+  height: 22px;
+  right: 2px;
+  bottom: 2px;
+  z-index: 20;
+  opacity: 0.65;
+  transition: opacity 140ms ease;
+}
+
+.ks-rgl-grid .react-grid-item:hover > .react-resizable-handle.react-resizable-handle-se {
+  opacity: 1;
+}
+
+.ks-rgl-grid .react-grid-item > .react-resizable-handle::after {
+  right: 5px;
+  bottom: 5px;
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid var(--ks-chart-1);
+  border-bottom: 2px solid var(--ks-chart-1);
+  border-radius: 1px;
+}
+
+/* Prevent hover lift jitter while actively dragging or resizing inside the grid */
+.ks-rgl-grid.ks-rgl-editing .ks-dash-card:hover {
+  transform: none;
+}

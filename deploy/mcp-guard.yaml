@@ -1,0 +1,884 @@
+# KubeSight MCP Guardrail Proxy (`kagent-mcp-guard`)
+# Transparent Streamable HTTP MCP proxy sitting between `RemoteMCPServer/kagent-tool-server`
+# and upstream `http://kagent-tools.kagent:8084/mcp`.
+#
+# Hard code-level guardrails applied across ALL agents & ALL sessions:
+#   1. Smart error-aware truncation (strips noisy K8s `last-applied-configuration`/`managedFields`,
+#      preserves Head + Middle fault-signal snippets + Tail) for both SSE & JSON
+#   2. Admin-controlled runtime mode (`standard` vs `deep` with auto-expiry TTL):
+#      - standard (default): max 4000 chars, tail_lines <= 50, max 8 read calls / 60s
+#      - deep (on-demand):   max 16000 chars, tail_lines <= 300, max 18 read calls / 60s (auto-resets after 15m)
+#   3. Write/remediation tools are strictly exempt from read-call rate caps
+#   4. Repeated-failure circuit breaker per (session, tool, resource-family) with 90s TTL (max 1 retry)
+#   5. Direct intranet forwarding bypassing HTTP_PROXY/HTTPS_PROXY + periodic stale session GC
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kagent-mcp-guard-code
+  namespace: kagent
+data:
+  mcp_guard.py: |
+    import collections
+    import http.client
+    import json
+    import os
+    import re
+    import threading
+    import time
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    UPSTREAM_URL = os.getenv("UPSTREAM_MCP_URL", "http://kagent-tools.kagent.svc.cluster.local:8084/mcp")
+    LISTEN_PORT = int(os.getenv("LISTEN_PORT", "8084"))
+
+    # Standard mode defaults (token-saving)
+    MAX_OUTPUT_CHARS = int(os.getenv("MAX_OUTPUT_CHARS", "4000"))
+    HEAD_CHARS = int(os.getenv("HEAD_CHARS", "1200"))
+    MIDDLE_SNIPPET_CHARS = int(os.getenv("MIDDLE_SNIPPET_CHARS", "800"))
+    TAIL_CHARS = int(os.getenv("TAIL_CHARS", "1800"))
+    MAX_CALLS_PER_WINDOW = int(os.getenv("MAX_CALLS_PER_WINDOW", "8"))
+    CALL_WINDOW_SECONDS = int(os.getenv("CALL_WINDOW_SECONDS", "60"))
+    MAX_LOG_TAIL_LINES = int(os.getenv("MAX_LOG_TAIL_LINES", "50"))
+
+    # Deep triage mode limits (admin opt-in, auto-expires back to standard)
+    DEEP_MAX_OUTPUT_CHARS = int(os.getenv("DEEP_MAX_OUTPUT_CHARS", "16000"))
+    DEEP_HEAD_CHARS = int(os.getenv("DEEP_HEAD_CHARS", "4000"))
+    DEEP_MIDDLE_SNIPPET_CHARS = int(os.getenv("DEEP_MIDDLE_SNIPPET_CHARS", "4000"))
+    DEEP_TAIL_CHARS = int(os.getenv("DEEP_TAIL_CHARS", "7500"))
+    DEEP_MAX_CALLS_PER_WINDOW = int(os.getenv("DEEP_MAX_CALLS_PER_WINDOW", "18"))
+    DEEP_MAX_LOG_TAIL_LINES = int(os.getenv("DEEP_MAX_LOG_TAIL_LINES", "300"))
+    DEEP_DEFAULT_TTL_MINUTES = int(os.getenv("DEEP_DEFAULT_TTL_MINUTES", "15"))
+    DEEP_MAX_TTL_MINUTES = int(os.getenv("DEEP_MAX_TTL_MINUTES", "60"))
+
+    # Circuit breaker & housekeeping
+    MAX_FAILURES_PER_FAMILY = int(os.getenv("MAX_FAILURES_PER_FAMILY", "2"))
+    FAILURE_TTL_SECONDS = int(os.getenv("FAILURE_TTL_SECONDS", "90"))
+    CLEANUP_INTERVAL_SECONDS = int(os.getenv("CLEANUP_INTERVAL_SECONDS", "60"))
+    UPSTREAM_TIMEOUT = int(os.getenv("UPSTREAM_TIMEOUT", "120"))
+
+    WRITE_TOOLS = frozenset({
+        "k8s_rollout",
+        "k8s_scale",
+        "k8s_scale_deployment",
+        "k8s_rollout_restart",
+        "k8s_patch_resource",
+        "k8s_delete_resource",
+        "k8s_apply_manifest",
+        "k8s_create_resource",
+    })
+
+    RESOURCE_ALIASES = {
+        "po": "pod", "pod": "pod", "pods": "pod",
+        "deploy": "deployment", "deployment": "deployment", "deployments": "deployment",
+        "sts": "statefulset", "statefulset": "statefulset", "statefulsets": "statefulset",
+        "ds": "daemonset", "daemonset": "daemonset", "daemonsets": "daemonset",
+        "rs": "replicaset", "replicaset": "replicaset", "replicasets": "replicaset",
+        "svc": "service", "service": "service", "services": "service",
+        "ing": "ingress", "ingress": "ingress", "ingresses": "ingress",
+        "cm": "configmap", "configmap": "configmap", "configmaps": "configmap",
+        "pvc": "pvc", "persistentvolumeclaim": "pvc", "persistentvolumeclaims": "pvc",
+        "pv": "pv", "persistentvolume": "pv", "persistentvolumes": "pv",
+        "no": "node", "node": "node", "nodes": "node",
+        "ns": "namespace", "namespace": "namespace", "namespaces": "namespace",
+        "ev": "event", "event": "event", "events": "event",
+        "cj": "cronjob", "cronjob": "cronjob", "cronjobs": "cronjob",
+        "job": "job", "jobs": "job",
+        "hpa": "hpa", "horizontalpodautoscaler": "hpa", "horizontalpodautoscalers": "hpa",
+        "pdb": "pdb", "poddisruptionbudget": "pdb", "poddisruptionbudgets": "pdb",
+        "crd": "crd", "customresourcedefinition": "crd", "customresourcedefinitions": "crd",
+        "prom": "prometheus", "prometheus": "prometheus", "prometheuses": "prometheus",
+        "promrule": "prometheusrule", "promrules": "prometheusrule",
+        "prometheusrule": "prometheusrule", "prometheusrules": "prometheusrule",
+        "smon": "servicemonitor", "servicemonitor": "servicemonitor", "servicemonitors": "servicemonitor",
+        "pmon": "podmonitor", "podmonitor": "podmonitor", "podmonitors": "podmonitor",
+        "am": "alertmanager", "alertmanager": "alertmanager", "alertmanagers": "alertmanager",
+        "amcfg": "alertmanagerconfig", "alertmanagerconfig": "alertmanagerconfig", "alertmanagerconfigs": "alertmanagerconfig",
+    }
+
+    ERROR_HINTS = (
+        "tool execution failed",
+        "failed: exit status",
+        "error from server (forbidden)",
+        "is forbidden:",
+        "error from server (notfound)",
+        "the server doesn't have a resource type",
+        "not found",
+        "403 forbidden",
+    )
+
+    FAULT_SIGNAL_RE = re.compile(
+        r"(?:\b(?:error|err|fatal|panic|crit|critical|warn|warning|failed|failure|refused|denied|timeout|timed out|killed|unhealthy|backoff|evicted|forbidden|unauthorized)\b"
+        r"|[A-Za-z]+(?:Error|Exception)\b"
+        r"|OOMKilled|CrashLoopBackOff|ImagePullBackOff|ErrImagePull|CreateContainerConfigError|RunContainerError"
+        r"|Exit Code:\s*[1-9]\d*|Last State:|Reason:\s*(?!Started|Pulled|Created|Scheduled)\S+)",
+        re.IGNORECASE,
+    )
+
+    DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+    def normalize_resource_family(tool_name: str, args: dict) -> str:
+        raw_type = str(args.get("resource_type") or args.get("kind") or "").strip().lower()
+        base_type = raw_type.split(".", 1)[0] if raw_type else ""
+        canonical = RESOURCE_ALIASES.get(base_type, base_type or "*")
+        ns = str(args.get("namespace") or ("_all" if args.get("all_namespaces") else "_default")).strip().lower()
+        name = str(args.get("resource_name") or args.get("pod_name") or args.get("name") or "*").strip().lower()
+        if name == "*":
+            return f"{tool_name}|{canonical}"
+        return f"{tool_name}|{canonical}|{ns}/{name}"
+
+
+    def strip_noisy_k8s_fields(text: str) -> str:
+        """
+        Strips verbose Kubernetes noise (`kubectl.kubernetes.io/last-applied-configuration`
+        and `managedFields`) from YAML/describe outputs before measuring truncation length.
+        """
+        if not isinstance(text, str) or (
+            "last-applied-configuration" not in text and "managedFields:" not in text
+        ):
+            return text
+
+        lines = text.splitlines(keepends=True)
+        out = []
+        skip_indent = None
+        for line in lines:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if skip_indent is not None:
+                if stripped.strip() == "" or indent > skip_indent:
+                    continue
+                skip_indent = None
+
+            if stripped.startswith("kubectl.kubernetes.io/last-applied-configuration:"):
+                out.append(" " * indent + "kubectl.kubernetes.io/last-applied-configuration: \"[omitted]\"\n")
+                # Also skip indented multiline block if block scalar (| or >) or continued lines
+                if stripped.rstrip().endswith(("|", ">", "|-", ">-")):
+                    skip_indent = indent
+                continue
+
+            if stripped.startswith("managedFields:"):
+                skip_indent = indent
+                continue
+
+            out.append(line)
+        return "".join(out)
+
+
+    def extract_middle_fault_snippets(middle_text: str, budget_chars: int) -> str:
+        """
+        Scans the omitted middle section for high-signal fault lines (ERROR/FATAL/OOMKilled/
+        Exit Code/Reason/Exception/Warning) and preserves them with +-1 line context within budget.
+        """
+        if not middle_text or budget_chars <= 0:
+            return ""
+        lines = middle_text.splitlines()
+        hit_indices = []
+        for idx, line in enumerate(lines):
+            if FAULT_SIGNAL_RE.search(line):
+                hit_indices.append(idx)
+        if not hit_indices:
+            return ""
+
+        selected = set()
+        for idx in hit_indices:
+            for j in (idx - 1, idx, idx + 1):
+                if 0 <= j < len(lines):
+                    selected.add(j)
+
+        ordered = sorted(selected)
+        chunks = []
+        used = 0
+        prev_idx = None
+        for idx in ordered:
+            line = lines[idx]
+            if len(line) > 260:
+                line = line[:257] + "..."
+            sep = "...\n" if (prev_idx is not None and idx > prev_idx + 1) else ""
+            piece = f"{sep}{line}\n"
+            if used + len(piece) > budget_chars:
+                break
+            chunks.append(piece)
+            used += len(piece)
+            prev_idx = idx
+        return "".join(chunks).strip()
+
+
+    def truncate_text(
+        text: str,
+        max_chars: int = MAX_OUTPUT_CHARS,
+        head_chars: int = HEAD_CHARS,
+        middle_budget: int = MIDDLE_SNIPPET_CHARS,
+        tail_chars: int = TAIL_CHARS,
+    ) -> str:
+        if not isinstance(text, str):
+            return text
+        cleaned = strip_noisy_k8s_fields(text)
+        if len(cleaned) <= max_chars:
+            return cleaned
+
+        keep_head = min(head_chars, max_chars // 2)
+        keep_tail = min(tail_chars, max_chars - keep_head)
+        middle_raw = cleaned[keep_head:len(cleaned) - keep_tail]
+        omitted_total = len(middle_raw)
+
+        snippets = extract_middle_fault_snippets(middle_raw, min(middle_budget, max(200, max_chars // 4)))
+        if snippets:
+            notice = (
+                f"\n\n[已智能截断：原始共 {len(text)} 字符，中间省略 {omitted_total} 字符；以下为自动捞取的中间关键异常片段]\n"
+                f"{snippets}\n"
+                f"[以上为中间异常摘录，下方为尾部内容；如需更全上下文可在界面开启「详细排障模式」]\n\n"
+            )
+        else:
+            notice = (
+                f"\n\n[已截断：原始共 {len(text)} 字符，省略中间 {omitted_total} 字符（中间区未检出明显异常关键词），"
+                f"请缩小查询范围、指定 tailLines 或在界面开启「详细排障模式」]\n\n"
+            )
+        return cleaned[:keep_head] + notice + cleaned[len(cleaned) - keep_tail:]
+
+
+    def is_error_tool_result(rpc_obj: dict) -> bool:
+        if not isinstance(rpc_obj, dict):
+            return False
+        if rpc_obj.get("error"):
+            return True
+        res = rpc_obj.get("result")
+        if not isinstance(res, dict):
+            return False
+        if res.get("isError") is True:
+            return True
+        content = res.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    low = item["text"][:400].lower()
+                    if any(h in low for h in ERROR_HINTS):
+                        return True
+        return False
+
+
+    def truncate_rpc_payload(rpc_obj: dict, limits: dict | None = None) -> tuple[dict, bool]:
+        if not isinstance(rpc_obj, dict):
+            return rpc_obj, False
+        res = rpc_obj.get("result")
+        if not isinstance(res, dict):
+            return rpc_obj, False
+        content = res.get("content")
+        if not isinstance(content, list):
+            return rpc_obj, False
+        lim = limits or {
+            "max_output_chars": MAX_OUTPUT_CHARS,
+            "head_chars": HEAD_CHARS,
+            "middle_budget": MIDDLE_SNIPPET_CHARS,
+            "tail_chars": TAIL_CHARS,
+        }
+        changed = False
+        new_content = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                orig = item["text"]
+                processed = truncate_text(
+                    orig,
+                    max_chars=lim["max_output_chars"],
+                    head_chars=lim["head_chars"],
+                    middle_budget=lim["middle_budget"],
+                    tail_chars=lim["tail_chars"],
+                )
+                if processed != orig:
+                    cloned = dict(item)
+                    cloned["text"] = processed
+                    new_content.append(cloned)
+                    changed = True
+                else:
+                    new_content.append(item)
+            else:
+                new_content.append(item)
+        if not changed:
+            return rpc_obj, False
+        out = dict(rpc_obj)
+        out_res = dict(res)
+        out_res["content"] = new_content
+        out["result"] = out_res
+        return out, True
+
+
+    def process_sse_body(raw_bytes: bytes, limits: dict | None = None, max_chars: int | None = None) -> tuple[bytes, bool, bool]:
+        if limits is None and max_chars is not None:
+            limits = {
+                "max_output_chars": max_chars,
+                "head_chars": HEAD_CHARS,
+                "middle_budget": MIDDLE_SNIPPET_CHARS,
+                "tail_chars": TAIL_CHARS,
+            }
+        text = raw_bytes.decode("utf-8", "replace")
+        had_error = False
+        modified = False
+        out_lines = []
+        for line in text.splitlines(keepends=True):
+            if line.startswith("data:"):
+                payload_str = line[5:].strip()
+                if payload_str:
+                    try:
+                        obj = json.loads(payload_str)
+                        if is_error_tool_result(obj):
+                            had_error = True
+                        new_obj, ch = truncate_rpc_payload(obj, limits=limits)
+                        if ch:
+                            modified = True
+                            ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                            out_lines.append("data: " + json.dumps(new_obj, ensure_ascii=False) + ending)
+                            continue
+                    except Exception:
+                        pass
+            out_lines.append(line)
+        if not modified:
+            return raw_bytes, had_error, False
+        return "".join(out_lines).encode("utf-8"), had_error, True
+
+
+    def process_json_body(raw_bytes: bytes, limits: dict | None = None, max_chars: int | None = None) -> tuple[bytes, bool, bool]:
+        if limits is None and max_chars is not None:
+            limits = {
+                "max_output_chars": max_chars,
+                "head_chars": HEAD_CHARS,
+                "middle_budget": MIDDLE_SNIPPET_CHARS,
+                "tail_chars": TAIL_CHARS,
+            }
+        try:
+            obj = json.loads(raw_bytes.decode("utf-8", "replace"))
+        except Exception:
+            return raw_bytes, False, False
+        had_error = is_error_tool_result(obj)
+        new_obj, modified = truncate_rpc_payload(obj, limits=limits)
+        if not modified:
+            return raw_bytes, had_error, False
+        return json.dumps(new_obj, ensure_ascii=False).encode("utf-8"), had_error, True
+
+
+    def build_guard_error_rpc(req_id, message: str) -> dict:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": message}],
+                "isError": True,
+            },
+        }
+
+
+    class GuardState:
+        """Thread-safe sliding-window rate limiter, failure circuit breaker, mode manager, and request sanitizer."""
+
+        def __init__(
+            self,
+            max_calls: int = MAX_CALLS_PER_WINDOW,
+            call_window_sec: int = CALL_WINDOW_SECONDS,
+            max_failures: int = MAX_FAILURES_PER_FAMILY,
+            failure_ttl_sec: int = FAILURE_TTL_SECONDS,
+            max_log_tail_lines: int = MAX_LOG_TAIL_LINES,
+            cleanup_interval_sec: int = CLEANUP_INTERVAL_SECONDS,
+            deep_max_calls: int = DEEP_MAX_CALLS_PER_WINDOW,
+            deep_max_log_tail_lines: int = DEEP_MAX_LOG_TAIL_LINES,
+            deep_max_output_chars: int = DEEP_MAX_OUTPUT_CHARS,
+            clock=time.monotonic,
+        ):
+            self.max_calls = max_calls
+            self.call_window_sec = call_window_sec
+            self.max_failures = max_failures
+            self.failure_ttl_sec = failure_ttl_sec
+            self.max_log_tail_lines = max_log_tail_lines
+            self.cleanup_interval_sec = cleanup_interval_sec
+            self.deep_max_calls = deep_max_calls
+            self.deep_max_log_tail_lines = deep_max_log_tail_lines
+            self.deep_max_output_chars = deep_max_output_chars
+            self.clock = clock
+
+            self._lock = threading.Lock()
+            self._calls: dict[str, collections.deque] = {}
+            self._failures: dict[tuple[str, str], collections.deque] = {}
+            self._last_cleanup = clock()
+            self._deep_until: float = 0.0
+
+        def _is_deep_unlocked(self, now: float) -> bool:
+            if self._deep_until > 0 and now >= self._deep_until:
+                self._deep_until = 0.0
+            return self._deep_until > now
+
+        def set_mode(self, mode: str, ttl_minutes: int = DEEP_DEFAULT_TTL_MINUTES) -> dict:
+            m = str(mode or "standard").strip().lower()
+            if m not in ("standard", "deep"):
+                raise ValueError("mode must be 'standard' or 'deep'")
+            now = self.clock()
+            with self._lock:
+                if m == "deep":
+                    clamped_min = max(1, min(int(ttl_minutes or DEEP_DEFAULT_TTL_MINUTES), DEEP_MAX_TTL_MINUTES))
+                    self._deep_until = now + clamped_min * 60.0
+                else:
+                    self._deep_until = 0.0
+                return self._snapshot_status_unlocked(now)
+
+        def get_status(self) -> dict:
+            now = self.clock()
+            with self._lock:
+                return self._snapshot_status_unlocked(now)
+
+        def _snapshot_status_unlocked(self, now: float) -> dict:
+            is_deep = self._is_deep_unlocked(now)
+            rem = max(0, int(round(self._deep_until - now))) if is_deep else 0
+            return {
+                "ok": True,
+                "mode": "deep" if is_deep else "standard",
+                "remainingSeconds": rem,
+                "limits": {
+                    "maxOutputChars": self.deep_max_output_chars if is_deep else MAX_OUTPUT_CHARS,
+                    "maxLogTailLines": self.deep_max_log_tail_lines if is_deep else self.max_log_tail_lines,
+                    "maxCallsPerWindow": self.deep_max_calls if is_deep else self.max_calls,
+                    "callWindowSeconds": self.call_window_sec,
+                    "maxFailuresPerFamily": self.max_failures,
+                    "failureTtlSeconds": self.failure_ttl_sec,
+                },
+            }
+
+        def get_active_truncation_limits(self) -> dict:
+            now = self.clock()
+            with self._lock:
+                if self._is_deep_unlocked(now):
+                    return {
+                        "max_output_chars": self.deep_max_output_chars,
+                        "head_chars": DEEP_HEAD_CHARS,
+                        "middle_budget": DEEP_MIDDLE_SNIPPET_CHARS,
+                        "tail_chars": DEEP_TAIL_CHARS,
+                    }
+            return {
+                "max_output_chars": MAX_OUTPUT_CHARS,
+                "head_chars": HEAD_CHARS,
+                "middle_budget": MIDDLE_SNIPPET_CHARS,
+                "tail_chars": TAIL_CHARS,
+            }
+
+        def _prune_deque(self, dq: collections.deque, cutoff: float) -> None:
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+
+        def cleanup_expired(self, force: bool = False) -> int:
+            now = self.clock()
+            with self._lock:
+                if not force and (now - self._last_cleanup) < self.cleanup_interval_sec:
+                    return 0
+                self._last_cleanup = now
+                removed = 0
+                call_cutoff = now - self.call_window_sec
+                for sid in list(self._calls.keys()):
+                    dq = self._calls[sid]
+                    self._prune_deque(dq, call_cutoff)
+                    if not dq:
+                        del self._calls[sid]
+                        removed += 1
+                fail_cutoff = now - self.failure_ttl_sec
+                for fkey in list(self._failures.keys()):
+                    dq = self._failures[fkey]
+                    self._prune_deque(dq, fail_cutoff)
+                    if not dq:
+                        del self._failures[fkey]
+                        removed += 1
+                return removed
+
+        def sanitize_and_check_call(self, session_id: str, tool_name: str, args: dict) -> tuple[dict, str | None, str]:
+            self.cleanup_expired()
+            sid = session_id or "_anonymous"
+            clean_args = dict(args) if isinstance(args, dict) else {}
+            family = normalize_resource_family(tool_name, clean_args)
+
+            now = self.clock()
+            with self._lock:
+                is_deep = self._is_deep_unlocked(now)
+                active_max_tail = self.deep_max_log_tail_lines if is_deep else self.max_log_tail_lines
+                active_max_calls = self.deep_max_calls if is_deep else self.max_calls
+
+            # 1) Clamp k8s_get_pod_logs tail_lines (<=50 standard, <=300 deep)
+            if tool_name == "k8s_get_pod_logs":
+                raw_tail = clean_args.get("tail_lines", clean_args.get("tailLines"))
+                try:
+                    parsed = int(raw_tail) if raw_tail is not None else active_max_tail
+                except (TypeError, ValueError):
+                    parsed = active_max_tail
+                clamped = max(1, min(parsed, active_max_tail))
+                clean_args["tail_lines"] = clamped
+                clean_args.pop("tailLines", None)
+
+            # 2) Always block dumping giant Prometheus generated rulefiles ConfigMaps (>150KB)
+            if tool_name in ("k8s_get_resource_yaml", "k8s_get_resources", "k8s_describe_resource"):
+                rtype = str(clean_args.get("resource_type") or "").strip().lower()
+                rname = str(clean_args.get("resource_name") or "").strip().lower()
+                if (rtype in ("cm", "configmap", "configmaps") or "configmap" in rtype) and "rulefiles" in rname:
+                    return (
+                        clean_args,
+                        "[护栏拦截] 禁止读取全量 Prometheus rulefiles ConfigMap（体积超 150KB，极易爆 Token），请改用 k8s_get_resources 查询 prometheusrules（namespace=monitoring）。",
+                        family,
+                    )
+
+            # 3) Write/remediation tools are strictly exempt from read-call rate cap
+            if tool_name in WRITE_TOOLS:
+                return clean_args, None, family
+
+            with self._lock:
+                # 4) Repeated failure circuit breaker (sliding TTL window)
+                fkey = (sid, family)
+                fdq = self._failures.get(fkey)
+                if fdq is not None:
+                    self._prune_deque(fdq, now - self.failure_ttl_sec)
+                    if not fdq:
+                        del self._failures[fkey]
+                    elif len(fdq) >= self.max_failures:
+                        return (
+                            clean_args,
+                            f"[熔断保护] 同类查询（{family}）在 {self.failure_ttl_sec}s 内已连续失败 {len(fdq)} 次（常见原因：403 权限受限或资源不存在），已中止重复试探。请立即停止重试并基于已有信息向用户作答。",
+                            family,
+                        )
+
+                # 5) Sliding-window read tool-call cap per MCP session
+                cdq = self._calls.setdefault(sid, collections.deque())
+                self._prune_deque(cdq, now - self.call_window_sec)
+                if len(cdq) >= active_max_calls:
+                    mode_hint = (
+                        "如需更深入排查，管理员可在对话页开启「详细排障模式」放宽上限。"
+                        if not is_deep
+                        else "当前详细排障模式已达安全步数保护上限。"
+                    )
+                    return (
+                        clean_args,
+                        f"[调用上限护栏] 当前会话在 {self.call_window_sec}s 内已达到只读工具调用上限（{active_max_calls} 次）。请立即基于已有证据汇总结论；写操作审批修复不受此上限限制。{mode_hint}",
+                        family,
+                    )
+                cdq.append(now)
+
+            return clean_args, None, family
+
+        def record_outcome(self, session_id: str, tool_name: str, family: str, is_error: bool) -> None:
+            if tool_name in WRITE_TOOLS:
+                return
+            sid = session_id or "_anonymous"
+            fkey = (sid, family)
+            now = self.clock()
+            with self._lock:
+                if is_error:
+                    fdq = self._failures.setdefault(fkey, collections.deque())
+                    self._prune_deque(fdq, now - self.failure_ttl_sec)
+                    fdq.append(now)
+                else:
+                    self._failures.pop(fkey, None)
+
+
+    STATE = GuardState()
+    UPSTREAM_PARSED = urllib.parse.urlparse(UPSTREAM_URL)
+    HOP_BY_HOP_HEADERS = frozenset({
+        "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+        "te", "trailers", "transfer-encoding", "upgrade", "content-length", "host",
+    })
+
+
+    def _format_guard_response(accept_header: str, rpc_obj: dict) -> tuple[bytes, str]:
+        raw_json = json.dumps(rpc_obj, ensure_ascii=False)
+        if "text/event-stream" in (accept_header or "").lower():
+            sse = f"event: message\ndata: {raw_json}\n\n"
+            return sse.encode("utf-8"), "text/event-stream"
+        return raw_json.encode("utf-8"), "application/json; charset=utf-8"
+
+
+    class GuardHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _send_simple(self, status: int, body: bytes, content_type: str, extra_headers=None, head_only=False):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def _forward_headers(self) -> dict:
+            out = {}
+            for k, v in self.headers.items():
+                if k.lower() not in HOP_BY_HOP_HEADERS:
+                    out[k] = v
+            return out
+
+        def _proxy_raw(self, method: str, body: bytes | None = None):
+            target_url = UPSTREAM_URL
+            if "?" in self.path:
+                target_url = UPSTREAM_URL + "?" + self.path.split("?", 1)[1]
+            req_headers = self._forward_headers()
+            req = urllib.request.Request(target_url, data=body, headers=req_headers, method=method)
+            try:
+                with DIRECT_OPENER.open(req, timeout=UPSTREAM_TIMEOUT) as resp:
+                    status = resp.status
+                    resp_headers = {k: v for k, v in resp.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
+                    resp_body = resp.read()
+                    return status, resp_headers, resp_body
+            except urllib.error.HTTPError as e:
+                resp_headers = {k: v for k, v in e.headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
+                return e.code, resp_headers, e.read()
+
+        def _stream_get_mcp(self):
+            host = UPSTREAM_PARSED.hostname or "kagent-tools.kagent.svc.cluster.local"
+            port = UPSTREAM_PARSED.port or 8084
+            path = UPSTREAM_PARSED.path or "/mcp"
+            if "?" in self.path:
+                path = path + "?" + self.path.split("?", 1)[1]
+            conn = http.client.HTTPConnection(host, port, timeout=UPSTREAM_TIMEOUT)
+            try:
+                conn.request("GET", path, headers=self._forward_headers())
+                resp = conn.getresponse()
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP_BY_HOP_HEADERS:
+                        self.send_header(k, v)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except Exception as e:
+                print(f"[MCP-GUARD] GET stream ended: {e}", flush=True)
+            finally:
+                conn.close()
+
+        def do_HEAD(self):
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path in ("/healthz", "/health", "/"):
+                self._send_simple(200, b"ok", "text/plain; charset=utf-8", head_only=True)
+                return
+            if path == "/guard/status":
+                body = json.dumps(STATE.get_status(), ensure_ascii=False).encode("utf-8")
+                self._send_simple(200, body, "application/json; charset=utf-8", head_only=True)
+                return
+            self._send_simple(404, b"not found", "text/plain; charset=utf-8", head_only=True)
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path in ("/healthz", "/health", "/"):
+                self._send_simple(200, b"ok", "text/plain; charset=utf-8")
+                return
+            if path == "/guard/status":
+                body = json.dumps(STATE.get_status(), ensure_ascii=False).encode("utf-8")
+                self._send_simple(200, body, "application/json; charset=utf-8", extra_headers={"Cache-Control": "no-store"})
+                return
+            if path == "/mcp":
+                self._stream_get_mcp()
+                return
+            self._send_simple(404, b"not found", "text/plain; charset=utf-8")
+
+        def do_DELETE(self):
+            status, headers, body = self._proxy_raw("DELETE", None)
+            self._send_simple(status, body, headers.pop("Content-Type", "application/json"), extra_headers=headers)
+
+        def do_POST(self):
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            raw_body = self.rfile.read(length) if length > 0 else b""
+
+            # Admin runtime mode control endpoint (/guard/mode)
+            if path == "/guard/mode":
+                try:
+                    data = json.loads(raw_body.decode("utf-8", "replace")) if raw_body else {}
+                    mode = str(data.get("mode") or "standard")
+                    ttl_min = int(data.get("ttlMinutes", data.get("ttl_minutes", DEEP_DEFAULT_TTL_MINUTES)))
+                    st = STATE.set_mode(mode, ttl_minutes=ttl_min)
+                    print(f"[MCP-GUARD] Mode switched -> {st['mode']} (remaining={st['remainingSeconds']}s)", flush=True)
+                    self._send_simple(200, json.dumps(st, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                except Exception as e:
+                    err = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                    self._send_simple(400, err, "application/json; charset=utf-8")
+                return
+
+            session_id = self.headers.get("Mcp-Session-Id", "")
+            accept_hdr = self.headers.get("Accept", "")
+
+            rpc_req = None
+            try:
+                if raw_body:
+                    rpc_req = json.loads(raw_body.decode("utf-8", "replace"))
+            except Exception:
+                rpc_req = None
+
+            # Pass-through everything except JSON-RPC `tools/call`
+            if not isinstance(rpc_req, dict) or rpc_req.get("method") != "tools/call":
+                status, headers, body = self._proxy_raw("POST", raw_body)
+                ctype = headers.pop("Content-Type", headers.pop("content-type", "application/json"))
+                self._send_simple(status, body, ctype, extra_headers=headers)
+                return
+
+            req_id = rpc_req.get("id")
+            params = rpc_req.get("params") if isinstance(rpc_req.get("params"), dict) else {}
+            tool_name = str(params.get("name") or "")
+            raw_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+
+            clean_args, block_msg, family = STATE.sanitize_and_check_call(session_id, tool_name, raw_args)
+            if block_msg is not None:
+                print(f"[MCP-GUARD] BLOCKED sid={session_id[:10]} tool={tool_name} family={family}", flush=True)
+                err_rpc = build_guard_error_rpc(req_id, block_msg)
+                out_bytes, out_ctype = _format_guard_response(accept_hdr, err_rpc)
+                extra = {"Cache-Control": "no-cache"}
+                if session_id:
+                    extra["Mcp-Session-Id"] = session_id
+                self._send_simple(200, out_bytes, out_ctype, extra_headers=extra)
+                return
+
+            forward_body = raw_body
+            if clean_args != raw_args:
+                patched = dict(rpc_req)
+                patched_params = dict(params)
+                patched_params["arguments"] = clean_args
+                patched["params"] = patched_params
+                forward_body = json.dumps(patched, ensure_ascii=False).encode("utf-8")
+
+            status, headers, resp_body = self._proxy_raw("POST", forward_body)
+            ctype = headers.pop("Content-Type", headers.pop("content-type", "application/json"))
+            resp_sid = headers.get("Mcp-Session-Id") or headers.get("mcp-session-id") or session_id
+            trunc_limits = STATE.get_active_truncation_limits()
+
+            if "text/event-stream" in ctype.lower():
+                new_body, had_err, truncated = process_sse_body(resp_body, limits=trunc_limits)
+            else:
+                new_body, had_err, truncated = process_json_body(resp_body, limits=trunc_limits)
+
+            STATE.record_outcome(resp_sid, tool_name, family, had_err)
+            if truncated or had_err:
+                print(
+                    f"[MCP-GUARD] tool={tool_name} family={family} err={had_err} truncated={truncated} "
+                    f"bytes={len(resp_body)}->{len(new_body)}",
+                    flush=True,
+                )
+
+            self._send_simple(status, new_body, ctype, extra_headers=headers)
+
+        def log_message(self, *args):
+            pass
+
+
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+
+    if __name__ == "__main__":
+        print(
+            f"[MCP-GUARD] Listening on :{LISTEN_PORT} -> {UPSTREAM_URL} "
+            f"(std={MAX_OUTPUT_CHARS}c/{MAX_CALLS_PER_WINDOW}calls/{MAX_LOG_TAIL_LINES}tail, "
+            f"deep={DEEP_MAX_OUTPUT_CHARS}c/{DEEP_MAX_CALLS_PER_WINDOW}calls/{DEEP_MAX_LOG_TAIL_LINES}tail, "
+            f"breaker={MAX_FAILURES_PER_FAMILY}/{FAILURE_TTL_SECONDS}s)",
+            flush=True,
+        )
+        ReusableThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), GuardHandler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kagent-mcp-guard
+  namespace: kagent
+  labels:
+    app: kagent-mcp-guard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kagent-mcp-guard
+  template:
+    metadata:
+      labels:
+        app: kagent-mcp-guard
+    spec:
+      containers:
+        - name: mcp-guard
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/mcp_guard.py"]
+          ports:
+            - name: http-mcp
+              containerPort: 8084
+          env:
+            - name: UPSTREAM_MCP_URL
+              value: "http://kagent-tools.kagent.svc.cluster.local:8084/mcp"
+            - name: MAX_OUTPUT_CHARS
+              value: "4000"
+            - name: HEAD_CHARS
+              value: "1200"
+            - name: MIDDLE_SNIPPET_CHARS
+              value: "800"
+            - name: TAIL_CHARS
+              value: "1800"
+            - name: MAX_CALLS_PER_WINDOW
+              value: "8"
+            - name: CALL_WINDOW_SECONDS
+              value: "60"
+            - name: MAX_LOG_TAIL_LINES
+              value: "50"
+            - name: DEEP_MAX_OUTPUT_CHARS
+              value: "16000"
+            - name: DEEP_HEAD_CHARS
+              value: "4000"
+            - name: DEEP_MIDDLE_SNIPPET_CHARS
+              value: "4000"
+            - name: DEEP_TAIL_CHARS
+              value: "7500"
+            - name: DEEP_MAX_CALLS_PER_WINDOW
+              value: "18"
+            - name: DEEP_MAX_LOG_TAIL_LINES
+              value: "300"
+            - name: DEEP_DEFAULT_TTL_MINUTES
+              value: "15"
+            - name: MAX_FAILURES_PER_FAMILY
+              value: "2"
+            - name: FAILURE_TTL_SECONDS
+              value: "90"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8084
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8084
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 20m
+              memory: 48Mi
+            limits:
+              cpu: 300m
+              memory: 128Mi
+          volumeMounts:
+            - name: code
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: kagent-mcp-guard-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kagent-mcp-guard
+  namespace: kagent
+spec:
+  selector:
+    app: kagent-mcp-guard
+  ports:
+    - name: http-mcp
+      port: 8084
+      targetPort: 8084

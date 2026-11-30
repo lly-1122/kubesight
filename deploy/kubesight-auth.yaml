@@ -1,0 +1,791 @@
+# KubeSight Gateway Authentication Service (Zero K8s RBAC, Pure Python 3.11 Stdlib)
+# Works with Nginx `auth_request /_auth_verify` to enforce authentication across ALL backend routes:
+#   /api/, /prom/, /dispatcher/, /guard/, /headlamp/
+#
+# Credentials MUST be stored in Kubernetes Secret `kubesight-auth-secret` (namespace: kagent),
+# NEVER hardcoded in this manifest or committed to Git.
+# Use `deploy/set-auth-credentials.sh` to create or rotate credentials safely.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubesight-auth-code
+  namespace: kagent
+  labels:
+    app: kubesight-auth
+data:
+  auth_server.py: |
+    #!/usr/bin/env python3
+    """
+    KubeSight Hardened Gateway Auth Service (stdlib-only).
+    - scrypt password hashing (N=16384, r=8, p=1) + constant-time comparison + anti-enumeration dummy hash
+    - HMAC-SHA256 signed + server-side revocable HttpOnly session cookies
+    - Optional RFC 6238 TOTP 2FA with single-use step replay protection
+    - Per-IP & per-username progressive brute-force lockout (429 + Retry-After)
+    - CSRF custom header (X-KubeSight-Auth: 1) + same-origin Origin/Referer validation
+    - Fail-closed if secret credentials are missing or malformed
+    """
+
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import os
+    import secrets
+    import struct
+    import sys
+    import threading
+    import time
+    from http.cookies import SimpleCookie
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse
+
+    COOKIE_NAME = "kubesight_session"
+    CSRF_HEADER = "x-kubesight-auth"
+    MAX_BODY_BYTES = 4096
+    MAX_SESSIONS = 200
+    SCRYPT_MAXMEM = 32 * 1024 * 1024
+
+    # Precomputed dummy salt/hash used for anti-user-enumeration timing equalization
+    _DUMMY_SALT = b"kubesight_dummy_salt_01"
+    _DUMMY_DK = hashlib.scrypt(b"dummy-password-timing-pad", salt=_DUMMY_SALT, n=16384, r=8, p=1, maxmem=SCRYPT_MAXMEM, dklen=32)
+
+
+    def hash_password(password: str, salt: bytes | None = None, n: int = 16384, r: int = 8, p: int = 1) -> str:
+        if not isinstance(password, str) or len(password) < 8:
+            raise ValueError("Password must be at least 8 characters")
+        salt_bytes = salt if salt is not None else secrets.token_bytes(16)
+        dk = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt_bytes,
+            n=n,
+            r=r,
+            p=p,
+            maxmem=SCRYPT_MAXMEM,
+            dklen=32,
+        )
+        b64_salt = base64.urlsafe_b64encode(salt_bytes).decode("ascii")
+        b64_dk = base64.urlsafe_b64encode(dk).decode("ascii")
+        return f"scrypt${n}${r}${p}${b64_salt}${b64_dk}"
+
+
+    def verify_password(password: str, stored_hash: str) -> bool:
+        if not isinstance(password, str) or not isinstance(stored_hash, str):
+            hashlib.scrypt(b"x", salt=_DUMMY_SALT, n=16384, r=8, p=1, maxmem=SCRYPT_MAXMEM, dklen=32)
+            return False
+        parts = stored_hash.strip().split("$")
+        if len(parts) != 6 or parts[0] != "scrypt":
+            hashlib.scrypt(password.encode("utf-8"), salt=_DUMMY_SALT, n=16384, r=8, p=1, maxmem=SCRYPT_MAXMEM, dklen=32)
+            return False
+        try:
+            n = int(parts[1])
+            r = int(parts[2])
+            p = int(parts[3])
+            if n < 1024 or n > 65536 or (n & (n - 1)) != 0 or r < 1 or r > 16 or p < 1 or p > 4:
+                raise ValueError("Invalid scrypt params")
+            salt_bytes = base64.urlsafe_b64decode(parts[4].encode("ascii"))
+            expected_dk = base64.urlsafe_b64decode(parts[5].encode("ascii"))
+            actual_dk = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt_bytes,
+                n=n,
+                r=r,
+                p=p,
+                maxmem=SCRYPT_MAXMEM,
+                dklen=len(expected_dk),
+            )
+            return hmac.compare_digest(actual_dk, expected_dk)
+        except Exception:
+            hashlib.scrypt(b"x", salt=_DUMMY_SALT, n=16384, r=8, p=1, maxmem=SCRYPT_MAXMEM, dklen=32)
+            return False
+
+
+    def _decode_base32_secret(secret_b32: str) -> bytes:
+        normalized = "".join(secret_b32.strip().upper().split())
+        pad_len = (-len(normalized)) % 8
+        return base64.b32decode(normalized + ("=" * pad_len), casefold=True)
+
+
+    def generate_totp(secret_b32: str, counter: int, digits: int = 6) -> str:
+        key = _decode_base32_secret(secret_b32)
+        msg = struct.pack(">Q", counter)
+        digest = hmac.new(key, msg, hashlib.sha1).digest()
+        offset = digest[-1] & 0x0F
+        code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+        return str(code_int).zfill(digits)
+
+
+    class TotpVerifier:
+        def __init__(self, secret_b32: str, period: int = 30, window: int = 1, clock=time.time):
+            self.secret_b32 = (secret_b32 or "").strip()
+            self.period = period
+            self.window = window
+            self.clock = clock
+            self._lock = threading.Lock()
+            self._last_used_step: int = -1
+
+        @property
+        def enabled(self) -> bool:
+            return bool(self.secret_b32)
+
+        def verify(self, code: str) -> bool:
+            if not self.enabled:
+                return True
+            cleaned = (code or "").strip().replace(" ", "")
+            if len(cleaned) != 6 or not cleaned.isdigit():
+                return False
+            current_step = int(self.clock() // self.period)
+            with self._lock:
+                for delta in range(-self.window, self.window + 1):
+                    step = current_step + delta
+                    if step <= self._last_used_step:
+                        continue
+                    try:
+                        expected = generate_totp(self.secret_b32, step)
+                    except Exception:
+                        return False
+                    if hmac.compare_digest(cleaned, expected):
+                        self._last_used_step = step
+                        return True
+            return False
+
+
+    class RateLimiter:
+        """
+        Dual-dimension brute-force defense:
+        - Primary key `pair:<ip>|<username>`: 5 fails -> 5m, 10 -> 30m, 15 -> 60m.
+          Isolates lockouts per (IP, username) so 5 failed attempts on a bogus username
+          NEVER lock out legitimate accounts behind the same NAT/office IP.
+        - Secondary anti-spray guard `ip:<ip>`: high threshold (25 fails / 15m -> 5m)
+          to stop distributed username enumeration from a single IP.
+        """
+
+        def __init__(self, window_seconds: int = 900, ip_spray_threshold: int = 25, clock=time.time):
+            self.window_seconds = window_seconds
+            self.ip_spray_threshold = max(10, int(ip_spray_threshold))
+            self.clock = clock
+            self._lock = threading.Lock()
+            self._entries: dict[str, dict] = {}
+
+        def _prune(self, now: float) -> None:
+            if len(self._entries) > 2000:
+                stale = [
+                    k for k, v in self._entries.items()
+                    if v["locked_until"] <= now and (not v["fails"] or v["fails"][-1] < now - self.window_seconds)
+                ]
+                for k in stale:
+                    del self._entries[k]
+
+        def _pair_key(self, ip: str, username: str) -> str:
+            norm_ip = (ip or "unknown").strip()
+            norm_user = (username or "").strip().lower()[:64] or "_empty"
+            return f"pair:{norm_ip}|{norm_user}"
+
+        def _ip_key(self, ip: str) -> str:
+            return f"ip:{(ip or 'unknown').strip()}"
+
+        def check(self, ip: str, username: str) -> tuple[bool, int]:
+            now = self.clock()
+            max_retry = 0
+            with self._lock:
+                for key in (self._pair_key(ip, username), self._ip_key(ip)):
+                    entry = self._entries.get(key)
+                    if entry and entry["locked_until"] > now:
+                        max_retry = max(max_retry, int(entry["locked_until"] - now) + 1)
+            return (max_retry == 0, max_retry)
+
+        def record_failure(self, ip: str, username: str) -> tuple[bool, int]:
+            now = self.clock()
+            locked_retry = 0
+            with self._lock:
+                self._prune(now)
+
+                # 1) Primary per-(IP, username) progressive lockout
+                p_key = self._pair_key(ip, username)
+                p_entry = self._entries.setdefault(p_key, {"fails": [], "locked_until": 0.0})
+                p_entry["fails"] = [ts for ts in p_entry["fails"] if ts >= now - self.window_seconds]
+                p_entry["fails"].append(now)
+                p_count = len(p_entry["fails"])
+                if p_count >= 15:
+                    p_lock = 3600
+                elif p_count >= 10:
+                    p_lock = 1800
+                elif p_count >= 5:
+                    p_lock = 300
+                else:
+                    p_lock = 0
+                if p_lock > 0:
+                    p_entry["locked_until"] = max(p_entry["locked_until"], now + p_lock)
+                    locked_retry = max(locked_retry, int(p_entry["locked_until"] - now) + 1)
+
+                # 2) Secondary high-threshold IP spray guard
+                i_key = self._ip_key(ip)
+                i_entry = self._entries.setdefault(i_key, {"fails": [], "locked_until": 0.0})
+                i_entry["fails"] = [ts for ts in i_entry["fails"] if ts >= now - self.window_seconds]
+                i_entry["fails"].append(now)
+                if len(i_entry["fails"]) >= self.ip_spray_threshold:
+                    i_entry["locked_until"] = max(i_entry["locked_until"], now + 300)
+                    locked_retry = max(locked_retry, int(i_entry["locked_until"] - now) + 1)
+
+            return (locked_retry > 0, locked_retry)
+
+        def reset(self, ip: str, username: str) -> None:
+            with self._lock:
+                self._entries.pop(self._pair_key(ip, username), None)
+
+
+    class SessionManager:
+        def __init__(
+            self,
+            session_secret: str,
+            absolute_ttl: int = 43200,
+            idle_ttl: int = 14400,
+            max_sessions: int = MAX_SESSIONS,
+            clock=time.time,
+        ):
+            self.session_secret = (session_secret or "").encode("utf-8")
+            self.absolute_ttl = max(300, int(absolute_ttl))
+            self.idle_ttl = max(300, int(idle_ttl))
+            self.max_sessions = max_sessions
+            self.clock = clock
+            self._lock = threading.Lock()
+            self._sessions: dict[str, dict] = {}
+
+        def _sign(self, sid: str) -> str:
+            return hmac.new(self.session_secret, sid.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        def create_session(self, username: str, ip: str, user_agent: str) -> tuple[str, dict]:
+            now = self.clock()
+            sid = secrets.token_urlsafe(32)
+            sig = self._sign(sid)
+            token = f"{sid}.{sig}"
+            record = {
+                "sid": sid,
+                "username": username,
+                "created_at": now,
+                "last_seen": now,
+                "expires_at": now + self.absolute_ttl,
+                "ip": ip,
+                "user_agent": (user_agent or "")[:200],
+            }
+            with self._lock:
+                # Evict expired first
+                expired = [
+                    k for k, v in self._sessions.items()
+                    if v["expires_at"] <= now or (now - v["last_seen"]) >= self.idle_ttl
+                ]
+                for k in expired:
+                    del self._sessions[k]
+                # Enforce bounded capacity (evict oldest)
+                while len(self._sessions) >= self.max_sessions:
+                    oldest_key = min(self._sessions, key=lambda k: self._sessions[k]["last_seen"])
+                    del self._sessions[oldest_key]
+                self._sessions[sid] = record
+            return token, dict(record)
+
+        def _extract_valid_sid(self, token: str) -> str | None:
+            if not token or "." not in token or len(self.session_secret) < 32:
+                return None
+            sid, sig = token.split(".", 1)
+            if not sid or not sig:
+                return None
+            expected = self._sign(sid)
+            if not hmac.compare_digest(sig, expected):
+                return None
+            return sid
+
+        def verify_token(self, token: str, touch: bool = True) -> dict | None:
+            sid = self._extract_valid_sid(token)
+            if not sid:
+                return None
+            now = self.clock()
+            with self._lock:
+                record = self._sessions.get(sid)
+                if not record:
+                    return None
+                if record["expires_at"] <= now or (now - record["last_seen"]) >= self.idle_ttl:
+                    del self._sessions[sid]
+                    return None
+                if touch:
+                    record["last_seen"] = now
+                return dict(record)
+
+        def revoke_token(self, token: str) -> bool:
+            sid = self._extract_valid_sid(token)
+            if not sid:
+                return False
+            with self._lock:
+                return self._sessions.pop(sid, None) is not None
+
+        def revoke_all(self) -> int:
+            with self._lock:
+                count = len(self._sessions)
+                self._sessions.clear()
+                return count
+
+
+    class AuthService:
+        def __init__(
+            self,
+            username: str,
+            password_hash: str,
+            session_secret: str,
+            totp_secret: str = "",
+            absolute_ttl: int = 43200,
+            idle_ttl: int = 14400,
+            cookie_secure_mode: str = "auto",
+            clock=time.time,
+        ):
+            self.username = (username or "").strip()
+            self.password_hash = (password_hash or "").strip()
+            self.session_secret = (session_secret or "").strip()
+            self.cookie_secure_mode = (cookie_secure_mode or "auto").strip().lower()
+            self.clock = clock
+            self.totp = TotpVerifier(totp_secret, clock=clock)
+            self.rate_limiter = RateLimiter(clock=clock)
+            self.sessions = SessionManager(
+                self.session_secret,
+                absolute_ttl=absolute_ttl,
+                idle_ttl=idle_ttl,
+                clock=clock,
+            )
+
+        @property
+        def is_configured(self) -> bool:
+            return (
+                bool(self.username)
+                and self.password_hash.startswith("scrypt$")
+                and len(self.session_secret) >= 32
+            )
+
+        def should_set_secure_cookie(self, forwarded_proto: str) -> bool:
+            if self.cookie_secure_mode == "true":
+                return True
+            if self.cookie_secure_mode == "false":
+                return False
+            return (forwarded_proto or "").strip().lower() == "https"
+
+        def validate_csrf(self, headers: dict[str, str]) -> tuple[bool, str]:
+            norm = {k.lower(): v for k, v in headers.items()}
+            if norm.get(CSRF_HEADER, "").strip() != "1":
+                return False, "Missing or invalid CSRF header"
+            host = (norm.get("x-forwarded-host") or norm.get("host") or "").strip().lower()
+            origin = norm.get("origin", "").strip()
+            referer = norm.get("referer", "").strip()
+            if origin and host:
+                parsed = urlparse(origin)
+                if parsed.netloc.lower() != host:
+                    return False, "Cross-origin request rejected"
+            elif referer and host:
+                parsed = urlparse(referer)
+                if parsed.netloc.lower() != host:
+                    return False, "Cross-origin referer rejected"
+            return True, ""
+
+        def authenticate(self, username: str, password: str, totp_code: str, ip: str, user_agent: str) -> tuple[int, dict, str | None]:
+            if not self.is_configured:
+                return 503, {"ok": False, "error": "服务端鉴权密钥未配置，请先初始化 kubesight-auth-secret"}, None
+
+            allowed, retry_after = self.rate_limiter.check(ip, username)
+            if not allowed:
+                print(f"[AUTH] LOCKOUT ip={ip} retry_after={retry_after}s", flush=True)
+                return (
+                    429,
+                    {
+                        "ok": False,
+                        "error": f"连续登录失败次数过多，请在 {retry_after} 秒后重试",
+                        "retryAfter": retry_after,
+                    },
+                    None,
+                )
+
+            submitted_user = (username or "").strip()
+            user_match = hmac.compare_digest(submitted_user.encode("utf-8"), self.username.encode("utf-8"))
+            # Always execute scrypt even when username does not match (anti-enumeration timing defense)
+            pwd_match = verify_password(password or "", self.password_hash if user_match else "invalid")
+            totp_ok = self.totp.verify(totp_code) if (user_match and pwd_match) else False
+
+            if not (user_match and pwd_match and totp_ok):
+                locked, lock_retry = self.rate_limiter.record_failure(ip, submitted_user)
+                reason = "totp_invalid" if (user_match and pwd_match and not totp_ok) else "bad_credentials"
+                print(f"[AUTH] LOGIN_FAIL ip={ip} reason={reason} locked={locked}", flush=True)
+                if locked:
+                    return (
+                        429,
+                        {
+                            "ok": False,
+                            "error": f"连续登录失败次数过多，已临时锁定 {lock_retry} 秒",
+                            "retryAfter": lock_retry,
+                        },
+                        None,
+                    )
+                err_msg = (
+                    "动态验证码（TOTP）无效或已过期，请核对后重试"
+                    if reason == "totp_invalid"
+                    else "用户名或密码错误"
+                )
+                return 401, {"ok": False, "error": err_msg}, None
+
+            self.rate_limiter.reset(ip, submitted_user)
+            token, rec = self.sessions.create_session(self.username, ip, user_agent)
+            print(f"[AUTH] LOGIN_OK user={self.username} ip={ip}", flush=True)
+            return (
+                200,
+                {
+                    "ok": True,
+                    "username": self.username,
+                    "expiresAt": int(rec["expires_at"] * 1000),
+                    "idleTimeoutSeconds": self.sessions.idle_ttl,
+                },
+                token,
+            )
+
+
+    def extract_session_cookie(cookie_header: str) -> str:
+        if not cookie_header:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(cookie_header)
+        except Exception:
+            return ""
+        morsel = jar.get(COOKIE_NAME)
+        return morsel.value if morsel else ""
+
+
+    def build_set_cookie_header(token: str, max_age: int, secure: bool) -> str:
+        parts = [
+            f"{COOKIE_NAME}={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={max(0, int(max_age))}",
+        ]
+        if max_age <= 0:
+            parts.append("Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+
+    def make_handler(service: AuthService):
+        class AuthRequestHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                # Suppress default verbose per-request access logs (especially noisy /auth/verify subrequests)
+                return
+
+            def _client_ip(self) -> str:
+                xff = self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP") or ""
+                if xff:
+                    return xff.split(",")[0].strip()
+                return self.client_address[0] if self.client_address else "unknown"
+
+            def _send_json(self, status: int, payload: dict, extra_headers: dict[str, str] | None = None):
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                if status >= 400:
+                    self.close_connection = True
+                    self.send_header("Connection", "close")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None):
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+
+            def _read_json_body(self) -> tuple[dict | None, int, str]:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return None, 400, "Invalid Content-Length"
+                if length <= 0 or length > MAX_BODY_BYTES:
+                    return None, 400, "Invalid request body size"
+                raw = self.rfile.read(length)
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    return None, 400, "Malformed JSON payload"
+                if not isinstance(data, dict):
+                    return None, 400, "JSON body must be an object"
+                return data, 200, ""
+
+            def do_GET(self):
+                path = urlparse(self.path).path
+                if path == "/healthz":
+                    self._send_json(200, {"ok": True, "configured": service.is_configured})
+                    return
+
+                token = extract_session_cookie(self.headers.get("Cookie", ""))
+
+                if path == "/auth/verify":
+                    if not service.is_configured:
+                        self._send_empty(401)
+                        return
+                    rec = service.sessions.verify_token(token, touch=True)
+                    if not rec:
+                        self._send_empty(401)
+                        return
+                    self._send_empty(200, {"X-Auth-User": rec["username"]})
+                    return
+
+                if path == "/auth/status":
+                    rec = service.sessions.verify_token(token, touch=False) if service.is_configured else None
+                    if rec:
+                        self._send_json(
+                            200,
+                            {
+                                "authenticated": True,
+                                "username": rec["username"],
+                                "totpRequired": service.totp.enabled,
+                                "expiresAt": int(rec["expires_at"] * 1000),
+                                "idleTimeoutSeconds": service.sessions.idle_ttl,
+                            },
+                        )
+                    else:
+                        unauth_payload = {
+                            "authenticated": False,
+                            "totpRequired": service.totp.enabled,
+                        }
+                        if not service.is_configured:
+                            unauth_payload["configured"] = False
+                        self._send_json(200, unauth_payload)
+                    return
+
+                self._send_json(404, {"ok": False, "error": "Not found"})
+
+            def _drain_body(self) -> None:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self.close_connection = True
+                    return
+                if 0 < length <= MAX_BODY_BYTES:
+                    self.rfile.read(length)
+                elif length > MAX_BODY_BYTES:
+                    self.close_connection = True
+
+            def do_POST(self):
+                path = urlparse(self.path).path
+                csrf_ok, csrf_err = service.validate_csrf(dict(self.headers.items()))
+                if not csrf_ok:
+                    self._drain_body()
+                    self._send_json(403, {"ok": False, "error": csrf_err})
+                    return
+
+                secure = service.should_set_secure_cookie(self.headers.get("X-Forwarded-Proto", ""))
+                token = extract_session_cookie(self.headers.get("Cookie", ""))
+
+                if path == "/auth/login":
+                    data, err_code, err_msg = self._read_json_body()
+                    if data is None:
+                        self._send_json(err_code, {"ok": False, "error": err_msg})
+                        return
+                    status, payload, new_token = service.authenticate(
+                        username=str(data.get("username") or ""),
+                        password=str(data.get("password") or ""),
+                        totp_code=str(data.get("totpCode") or ""),
+                        ip=self._client_ip(),
+                        user_agent=self.headers.get("User-Agent", ""),
+                    )
+                    extra: dict[str, str] = {}
+                    if new_token:
+                        extra["Set-Cookie"] = build_set_cookie_header(
+                            new_token, service.sessions.absolute_ttl, secure
+                        )
+                    if status == 429 and "retryAfter" in payload:
+                        extra["Retry-After"] = str(payload["retryAfter"])
+                    self._send_json(status, payload, extra)
+                    return
+
+                if path == "/auth/logout":
+                    self._drain_body()
+                    if token:
+                        service.sessions.revoke_token(token)
+                    print(f"[AUTH] LOGOUT ip={self._client_ip()}", flush=True)
+                    self._send_json(
+                        200,
+                        {"ok": True},
+                        {"Set-Cookie": build_set_cookie_header("", 0, secure)},
+                    )
+                    return
+
+                if path == "/auth/logout-all":
+                    self._drain_body()
+                    rec = service.sessions.verify_token(token, touch=False)
+                    if not rec:
+                        self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                        return
+                    revoked = service.sessions.revoke_all()
+                    print(f"[AUTH] LOGOUT_ALL user={rec['username']} revoked={revoked} ip={self._client_ip()}", flush=True)
+                    self._send_json(
+                        200,
+                        {"ok": True, "revoked": revoked},
+                        {"Set-Cookie": build_set_cookie_header("", 0, secure)},
+                    )
+                    return
+
+                self._drain_body()
+                self._send_json(404, {"ok": False, "error": "Not found"})
+
+        return AuthRequestHandler
+
+
+    def main():
+        port = int(os.environ.get("PORT", "8085"))
+        service = AuthService(
+            username=os.environ.get("AUTH_USERNAME", "admin"),
+            password_hash=os.environ.get("AUTH_PASSWORD_HASH", ""),
+            session_secret=os.environ.get("SESSION_SECRET", ""),
+            totp_secret=os.environ.get("AUTH_TOTP_SECRET", ""),
+            absolute_ttl=int(os.environ.get("AUTH_SESSION_TTL_SECONDS", "43200")),
+            idle_ttl=int(os.environ.get("AUTH_IDLE_TTL_SECONDS", "14400")),
+            cookie_secure_mode=os.environ.get("AUTH_COOKIE_SECURE", "auto"),
+        )
+        print(
+            f"[AUTH] Starting kubesight-auth on 0.0.0.0:{port} configured={service.is_configured} totp={service.totp.enabled}",
+            flush=True,
+        )
+        ThreadingHTTPServer.request_queue_size = 64
+        server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(service))
+        server.daemon_threads = True
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+
+
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubesight-auth
+  namespace: kagent
+  labels:
+    app: kubesight-auth
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubesight-auth
+  template:
+    metadata:
+      labels:
+        app: kubesight-auth
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: auth
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/app/auth_server.py"]
+          ports:
+            - containerPort: 8085
+              name: http
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: PORT
+              value: "8085"
+            - name: AUTH_SESSION_TTL_SECONDS
+              value: "43200"
+            - name: AUTH_IDLE_TTL_SECONDS
+              value: "14400"
+            - name: AUTH_COOKIE_SECURE
+              value: "auto"
+            - name: AUTH_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: kubesight-auth-secret
+                  key: AUTH_USERNAME
+                  optional: true
+            - name: AUTH_PASSWORD_HASH
+              valueFrom:
+                secretKeyRef:
+                  name: kubesight-auth-secret
+                  key: AUTH_PASSWORD_HASH
+                  optional: true
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: kubesight-auth-secret
+                  key: SESSION_SECRET
+                  optional: true
+            - name: AUTH_TOTP_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: kubesight-auth-secret
+                  key: AUTH_TOTP_SECRET
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8085
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8085
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 15m
+              memory: 24Mi
+            limits:
+              cpu: 200m
+              memory: 96Mi
+          volumeMounts:
+            - name: code
+              mountPath: /app/auth_server.py
+              subPath: auth_server.py
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: kubesight-auth-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubesight-auth
+  namespace: kagent
+  labels:
+    app: kubesight-auth
+spec:
+  type: ClusterIP
+  selector:
+    app: kubesight-auth
+  ports:
+    - name: http
+      port: 8085
+      targetPort: 8085
