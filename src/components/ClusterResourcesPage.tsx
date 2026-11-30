@@ -2,14 +2,12 @@ import {
   AlertTriangle,
   Bell,
   Box,
-  Boxes,
   CalendarClock,
   Check,
   CheckCircle2,
   Code2,
   Copy,
   Database,
-  ExternalLink,
   FileCode2,
   FileText,
   FolderKanban,
@@ -53,6 +51,7 @@ import {
   type K8sStatefulSetRow,
   type PodStatusFilter,
 } from '@/lib/k8sProxyApi';
+import { fetchArchivedEvents } from '@/lib/eventsArchiveApi';
 import {
   buildDeletePodPrompt,
   buildRestartWorkloadPrompt,
@@ -118,6 +117,10 @@ export function ClusterResourcesPage({
   const [refreshing, setRefreshing] = useState(false);
 
   const [subTab, setSubTab] = useState<ClusterResourceTab>('pods');
+  const [eventsMode, setEventsMode] = useState<'live' | '24h' | '7d'>('live');
+  const [archivedEvents, setArchivedEvents] = useState<K8sEventRow[]>([]);
+  const [eventsArchiveError, setEventsArchiveError] = useState<string | null>(null);
+  const [eventsArchiveLoading, setEventsArchiveLoading] = useState(false);
   const [namespaceFilter, setNamespaceFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
@@ -492,6 +495,53 @@ export function ClusterResourcesPage({
     [snapshot.events, namespaceFilter, onlyAbnormal, q],
   );
 
+  // 历史事件归档（仅供页面展示，不进入 Agent 上下文）
+  useEffect(() => {
+    if (subTab !== 'events' || eventsMode === 'live') {
+      setArchivedEvents([]);
+      setEventsArchiveError(null);
+      setEventsArchiveLoading(false);
+      return;
+    }
+    let active = true;
+    setEventsArchiveLoading(true);
+    setEventsArchiveError(null);
+    fetchArchivedEvents({
+      range: eventsMode,
+      ns: namespaceFilter !== 'ALL' ? namespaceFilter : undefined,
+      type: onlyAbnormal ? 'Warning' : undefined,
+      q: q || undefined,
+      limit: 300,
+    })
+      .then((list) => {
+        if (!active) return;
+        setArchivedEvents(
+          list.map((e) => ({
+            uid: e.uid || e.name || `${e.namespace}-${e.lastTimestamp}`,
+            namespace: e.namespace || '',
+            type: e.type || 'Normal',
+            reason: e.reason || 'Event',
+            objectRef: e.object || '-',
+            message: e.message || '',
+            count: e.count || 1,
+            lastTimestamp: e.lastTimestamp || '',
+            raw: { metadata: { name: e.uid || '' } } as unknown as K8sEventRow['raw'],
+          })),
+        );
+      })
+      .catch((err) => {
+        if (!active) return;
+        setArchivedEvents([]);
+        setEventsArchiveError(err instanceof Error ? err.message : '历史事件归档查询失败');
+      })
+      .finally(() => {
+        if (active) setEventsArchiveLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [subTab, eventsMode, namespaceFilter, onlyAbnormal, q]);
+
   // Keep the open inspector drawer synced with the latest 15s background snapshot
   const liveInspected = useMemo<InspectedResource | null>(() => {
     if (!inspected) return null;
@@ -672,21 +722,21 @@ export function ClusterResourcesPage({
     },
     {
       id: 'network',
-      label: '服务',
+      label: 'Services',
       fullTitle: 'Services & Ingress 服务与网关',
       icon: Globe,
       count: snapshot.services.length,
     },
     {
       id: 'nodes',
-      label: '节点',
+      label: 'Nodes',
       fullTitle: 'Nodes 集群节点',
       icon: Server,
       count: snapshot.nodes.length,
     },
     {
       id: 'events',
-      label: '事件',
+      label: 'Events',
       fullTitle: 'Events 集群事件',
       icon: Bell,
       count: snapshot.events.length,
@@ -694,7 +744,7 @@ export function ClusterResourcesPage({
     },
     {
       id: 'namespaces',
-      label: '命名空间',
+      label: 'Namespaces',
       fullTitle: 'Namespaces 命名空间',
       icon: FolderKanban,
       count: snapshot.namespaces.length,
@@ -858,6 +908,23 @@ export function ClusterResourcesPage({
                 </button>
               )}
 
+              {subTab === 'events' && (
+                <div className="inline-flex h-8 items-center rounded-lg border border-line bg-surface p-0.5 text-[11.5px]">
+                  {(['live', '24h', '7d'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setEventsMode(m)}
+                      className={`ks-tap rounded-md px-2.5 py-1 font-medium transition-colors ${
+                        eventsMode === m ? 'bg-cta text-cta-fg' : 'text-ink-2 hover:text-ink'
+                      }`}
+                    >
+                      {m === 'live' ? '实时' : m === '24h' ? '24h' : '7天'}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={handleManualRefresh}
@@ -867,18 +934,6 @@ export function ClusterResourcesPage({
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
               </button>
-
-              <a
-                href="/headlamp/c/main"
-                target="_blank"
-                rel="noopener noreferrer"
-                title="在新标签页打开完整 Headlamp 原生控制台"
-                className="ks-tap hidden h-8 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2.5 text-[11.5px] text-muted hover:border-line-strong hover:text-ink 2xl:inline-flex"
-              >
-                <Boxes className="h-3 w-3" />
-                <span>Headlamp 原版</span>
-                <ExternalLink className="h-3 w-3" />
-              </a>
             </div>
           </div>
         </div>
@@ -1074,17 +1129,31 @@ export function ClusterResourcesPage({
               }
             />
           ) : subTab === 'events' ? (
-            <EventsList
-              events={filteredEvents}
-              onDiagnose={(ev) =>
-                triggerAiForResource(
-                  ev.objectRef,
-                  '',
-                  ev.namespace,
-                  `${ev.reason}: ${ev.message.slice(0, 120)}`,
-                )
-              }
-            />
+            <div className="space-y-3">
+              {eventsMode !== 'live' && eventsArchiveError && (
+                <div className="flex items-start gap-2 rounded-lg border border-err-line bg-err-soft px-3 py-2 text-[12px] text-err-ink">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>历史事件归档查询失败：{eventsArchiveError}（已回退为空，可切回“实时”）</span>
+                </div>
+              )}
+              {eventsMode !== 'live' && eventsArchiveLoading && (
+                <div className="flex items-center gap-2 text-[12px] text-muted">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-chart-1" />
+                  <span>正在读取历史事件归档…</span>
+                </div>
+              )}
+              <EventsList
+                events={eventsMode === 'live' ? filteredEvents : archivedEvents}
+                onDiagnose={(ev) =>
+                  triggerAiForResource(
+                    ev.objectRef,
+                    '',
+                    ev.namespace,
+                    `${ev.reason}: ${ev.message.slice(0, 120)}`,
+                  )
+                }
+              />
+            </div>
           ) : (
             <NamespacesGrid
               namespaces={snapshot.namespaces}

@@ -11,7 +11,7 @@ metadata:
   namespace: kagent
 data:
   dispatcher.py: |
-    import collections, datetime, hmac, json, os, re, ssl, threading, time, urllib.request, urllib.parse, uuid
+    import collections, datetime, glob, gzip, hmac, json, os, re, ssl, threading, time, urllib.request, urllib.parse, uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     KAGENT_A2A_URL = os.getenv("KAGENT_A2A_URL", "http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/auto-ops-agent/")
@@ -37,6 +37,10 @@ data:
     SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
     DRILL_NS = os.getenv("DRILL_NAMESPACE", "biz-test")
     DRILL_DEPLOY = os.getenv("DRILL_DEPLOYMENT", "demo-biz")
+    EVENTS_ARCHIVE_DIR = os.getenv("EVENTS_ARCHIVE_DIR", "/opt/kubesight-events")
+    EVENTS_ARCHIVE_INTERVAL_SECONDS = int(os.getenv("EVENTS_ARCHIVE_INTERVAL_SECONDS", "120"))
+    EVENTS_ARCHIVE_RETENTION_DAYS = int(os.getenv("EVENTS_ARCHIVE_RETENTION_DAYS", "30"))
+    EVENTS_ARCHIVE_MAX_RECORDS = int(os.getenv("EVENTS_ARCHIVE_MAX_RECORDS", "300"))
 
     seen_lock = threading.Lock()
     seen_alerts = {}
@@ -47,6 +51,8 @@ data:
     rate_lock = threading.Lock()
     alert_rate_buckets = {}
     drill_rate_buckets = {}
+    events_archive_lock = threading.Lock()
+    events_archive_seen = {}
 
     _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
     _K8S_IDENT_RE = re.compile(r"[^a-zA-Z0-9._-]")
@@ -472,6 +478,173 @@ data:
             record["state"] = "error"
             _save_history_locked()
 
+    def _event_ts(ev):
+        for k in ("lastTimestamp", "eventTime", "firstTimestamp"):
+            v = ev.get(k)
+            if isinstance(v, str) and v:
+                t = _parse_iso_unix(v)
+                if t:
+                    return t
+        md = ev.get("metadata") or {}
+        return _parse_iso_unix(md.get("creationTimestamp"))
+
+
+    def _event_record(ev):
+        md = ev.get("metadata") or {}
+        inv = ev.get("involvedObject") or {}
+        return {
+            "uid": str(md.get("uid") or md.get("name") or ""),
+            "name": str(md.get("name") or ""),
+            "namespace": str(md.get("namespace") or ""),
+            "type": str(ev.get("type") or ""),
+            "reason": str(ev.get("reason") or ""),
+            "object": (str(inv.get("kind") or "") + "/" + str(inv.get("name") or "")).strip("/"),
+            "message": _sanitize_text(ev.get("message"), 1000, collapse_newlines=True),
+            "count": ev.get("count") if isinstance(ev.get("count"), int) else 1,
+            "lastTimestamp": str(ev.get("lastTimestamp") or ev.get("eventTime") or md.get("creationTimestamp") or ""),
+            "ts": _event_ts(ev),
+        }
+
+
+    def _compress_old_and_cleanup(today):
+        try:
+            os.makedirs(EVENTS_ARCHIVE_DIR, exist_ok=True)
+            for p in glob.glob(os.path.join(EVENTS_ARCHIVE_DIR, "*.jsonl")):
+                base = os.path.basename(p)[:-6]
+                if base == today:
+                    continue
+                try:
+                    with open(p, "rb") as fin, gzip.open(p + ".gz", "wb") as fout:
+                        fout.write(fin.read())
+                    os.remove(p)
+                except Exception as e:
+                    print("[DISPATCHER] events gzip warn: " + str(e), flush=True)
+            cutoff = datetime.datetime.now() - datetime.timedelta(days=EVENTS_ARCHIVE_RETENTION_DAYS)
+            cut_str = cutoff.strftime("%Y-%m-%d")
+            for p in glob.glob(os.path.join(EVENTS_ARCHIVE_DIR, "*.jsonl")) + glob.glob(os.path.join(EVENTS_ARCHIVE_DIR, "*.jsonl.gz")):
+                base = os.path.basename(p).split(".jsonl")[0]
+                if base < cut_str:
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+        except Exception as e:
+            print("[DISPATCHER] events cleanup warn: " + str(e), flush=True)
+
+
+    def _run_events_archive_once():
+        try:
+            resp = k8s_request("GET", "/api/v1/events")
+        except Exception as e:
+            print("[DISPATCHER] events fetch warn: " + str(e), flush=True)
+            return
+        items = resp.get("items") if isinstance(resp, dict) else None
+        if not isinstance(items, list):
+            return
+        now = time.time()
+        today = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        lines = []
+        with events_archive_lock:
+            for ev in items:
+                if not isinstance(ev, dict):
+                    continue
+                rec = _event_record(ev)
+                uid = rec["uid"]
+                key = (rec["count"], rec["lastTimestamp"])
+                if uid and events_archive_seen.get(uid) == key:
+                    continue
+                if uid:
+                    events_archive_seen[uid] = key
+                rec["_archivedAt"] = int(now)
+                lines.append(json.dumps(rec, ensure_ascii=False))
+            if lines:
+                try:
+                    os.makedirs(EVENTS_ARCHIVE_DIR, exist_ok=True)
+                    with open(os.path.join(EVENTS_ARCHIVE_DIR, today + ".jsonl"), "a", encoding="utf-8") as f:
+                        f.write("\n".join(lines) + "\n")
+                except Exception as e:
+                    print("[DISPATCHER] events write warn: " + str(e), flush=True)
+        _compress_old_and_cleanup(today)
+        if lines:
+            print("[DISPATCHER] events archived +" + str(len(lines)) + " (tracked=" + str(len(events_archive_seen)) + ")", flush=True)
+
+
+    def _start_events_archiver():
+        today = datetime.datetime.now().strftime("%Y-%m-%d")
+        _compress_old_and_cleanup(today)
+        while True:
+            try:
+                _run_events_archive_once()
+            except Exception as e:
+                print("[DISPATCHER] events archiver loop warn: " + str(e), flush=True)
+            time.sleep(max(30, EVENTS_ARCHIVE_INTERVAL_SECONDS))
+
+
+    def _read_archived_events(hours):
+        now = time.time()
+        cutoff = now - hours * 3600
+        start_day = datetime.datetime.fromtimestamp(cutoff).strftime("%Y-%m-%d")
+        today = datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        try:
+            names = os.listdir(EVENTS_ARCHIVE_DIR)
+        except Exception:
+            names = []
+        recs = []
+        for nm in names:
+            if not (nm.endswith(".jsonl") or nm.endswith(".jsonl.gz")):
+                continue
+            base = nm.split(".jsonl")[0]
+            if base < start_day or base > today:
+                continue
+            p = os.path.join(EVENTS_ARCHIVE_DIR, nm)
+            try:
+                if nm.endswith(".gz"):
+                    with gzip.open(p, "rt", encoding="utf-8") as f:
+                        data = f.read()
+                else:
+                    with open(p, "r", encoding="utf-8") as f:
+                        data = f.read()
+            except Exception:
+                continue
+            for line in data.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if (r.get("ts") or 0) >= cutoff:
+                    recs.append(r)
+        return recs
+
+
+    def merge_and_filter_events(recs, hours, ns, typ, kw, limit):
+        now = time.time()
+        cutoff = now - hours * 3600
+        latest = {}
+        for r in recs:
+            if (r.get("ts") or 0) < cutoff:
+                continue
+            uid = r.get("uid") or r.get("name") or ""
+            prev = latest.get(uid)
+            if prev is None or ((r.get("count") or 0), (r.get("ts") or 0)) >= ((prev.get("count") or 0), (prev.get("ts") or 0)):
+                latest[uid] = r
+        out = []
+        for r in latest.values():
+            if ns and r.get("namespace") != ns:
+                continue
+            if typ and str(r.get("type") or "").lower() != typ:
+                continue
+            if kw:
+                blob = (str(r.get("reason") or "") + " " + str(r.get("message") or "") + " " + str(r.get("object") or "")).lower()
+                if kw not in blob:
+                    continue
+            out.append(r)
+        out.sort(key=lambda x: (x.get("ts") or 0), reverse=True)
+        return out[:limit]
+
+
     class Handler(BaseHTTPRequestHandler):
         def _send_bytes(self, status, body, content_type, head_only=False):
             self.send_response(status)
@@ -622,6 +795,27 @@ data:
                 body = json.dumps({"alerts": items, "cooldown_seconds": COOLDOWN_SECONDS}, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(200, body, "application/json; charset=utf-8", head_only=head_only)
                 return
+            if path == "/events/archive":
+                qs = urllib.parse.parse_qs(parsed.query)
+                rng = (qs.get("range") or ["24h"])[0]
+                hours = {"24h": 24, "7d": 168, "14d": 336, "30d": 720}.get(rng)
+                if hours is None:
+                    try:
+                        hours = int(rng)
+                    except Exception:
+                        hours = 24
+                ns = (qs.get("ns") or [""])[0].strip()
+                typ = (qs.get("type") or [""])[0].strip().lower()
+                kw = (qs.get("q") or [""])[0].strip().lower()
+                try:
+                    limit = max(1, min(EVENTS_ARCHIVE_MAX_RECORDS, int((qs.get("limit") or [str(EVENTS_ARCHIVE_MAX_RECORDS)])[0])))
+                except Exception:
+                    limit = EVENTS_ARCHIVE_MAX_RECORDS
+                recs = _read_archived_events(hours)
+                out = merge_and_filter_events(recs, hours, ns, typ, kw, limit)
+                body = json.dumps({"ok": True, "range": rng, "count": len(out), "events": out}, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(200, body, "application/json; charset=utf-8", head_only=head_only)
+                return
             if path == "/drill/status":
                 try:
                     st = get_drill_status()
@@ -643,6 +837,7 @@ data:
 
     if __name__ == "__main__":
         threading.Thread(target=_startup_backfill_worker, daemon=True).start()
+        threading.Thread(target=_start_events_archiver, daemon=True).start()
         print("[DISPATCHER] Listening on :8000", flush=True)
         ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
 ---
@@ -713,10 +908,16 @@ spec:
             - name: code
               mountPath: /app
               readOnly: true
+            - name: events-archive
+              mountPath: /opt/kubesight-events
       volumes:
         - name: code
           configMap:
             name: alert-dispatcher-code
+        - name: events-archive
+          hostPath:
+            path: /opt/kubesight-events
+            type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service
@@ -730,3 +931,25 @@ spec:
     - name: http
       port: 8000
       targetPort: 8000
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: alert-dispatcher-events-read
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: alert-dispatcher-events-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: alert-dispatcher-events-read
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: kagent

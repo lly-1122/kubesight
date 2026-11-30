@@ -206,6 +206,55 @@ class TestAlertDispatcherHardening(unittest.TestCase):
         self.assertEqual(st["pods"][0]["waitingReason"], "ImagePullBackOff")
         self.assertIn("drill-broken-tag-999", st["image"])
 
+    def test_event_record_and_merge_dedupe(self):
+        ev = {"metadata": {"uid": "u1", "name": "e1", "namespace": "biz-test", "creationTimestamp": "2026-11-30T00:00:00Z"},
+              "type": "Warning", "reason": "BackOff", "involvedObject": {"kind": "Pod", "name": "p1"}, "message": "boom", "count": 2,
+              "lastTimestamp": "2026-11-30T00:00:00Z"}
+        r = DISP._event_record(ev)
+        self.assertEqual(r["uid"], "u1")
+        self.assertEqual(r["object"], "Pod/p1")
+        self.assertEqual(r["count"], 2)
+        self.assertEqual(r["type"], "Warning")
+        now = time.time()
+        recs = [
+            {"uid": "u1", "count": 1, "ts": now - 10, "namespace": "biz-test", "type": "Warning", "reason": "BackOff", "message": "a", "object": "Pod/p1"},
+            {"uid": "u1", "count": 5, "ts": now - 5, "namespace": "biz-test", "type": "Warning", "reason": "BackOff", "message": "a", "object": "Pod/p1"},
+            {"uid": "u2", "count": 1, "ts": now - 3, "namespace": "kagent", "type": "Normal", "reason": "Pulled", "message": "ok", "object": "Pod/p2"},
+        ]
+        out = DISP.merge_and_filter_events(recs, 24, "biz-test", "warning", "", 300)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["uid"], "u1")
+        self.assertEqual(out[0]["count"], 5)  # 保留最新(count 更大)
+        out2 = DISP.merge_and_filter_events(recs, 24, "", "", "p2", 300)
+        self.assertEqual(out2[0]["uid"], "u2")
+
+    def test_events_archive_write_and_dedupe(self):
+        import os
+        d = tempfile.mkdtemp()
+        orig_dir, orig_seen, orig_k8s = DISP.EVENTS_ARCHIVE_DIR, DISP.events_archive_seen, DISP.k8s_request
+        DISP.EVENTS_ARCHIVE_DIR = d
+        DISP.events_archive_seen = {}
+
+        def mk(count):
+            return {"items": [{"metadata": {"uid": "u1", "name": "e1", "namespace": "biz-test", "creationTimestamp": "2026-11-30T00:00:00Z"},
+                               "type": "Warning", "reason": "BackOff", "involvedObject": {"kind": "Pod", "name": "p1"}, "message": "x", "count": count,
+                               "lastTimestamp": "2026-11-30T00:00:00Z"}]}
+        try:
+            DISP.k8s_request = lambda m, p: mk(1)
+            DISP._run_events_archive_once()   # +1 line
+            DISP.k8s_request = lambda m, p: mk(1)
+            DISP._run_events_archive_once()   # 无变化 -> +0
+            DISP.k8s_request = lambda m, p: mk(3)
+            DISP._run_events_archive_once()   # count 变 -> +1
+            lines = []
+            for f in os.listdir(d):
+                if f.endswith(".jsonl"):
+                    with open(os.path.join(d, f), encoding="utf-8") as fh:
+                        lines += [l for l in fh.read().splitlines() if l.strip()]
+            self.assertEqual(len(lines), 2)  # 只写变更：首写 1 + count 变化 1
+        finally:
+            DISP.EVENTS_ARCHIVE_DIR, DISP.events_archive_seen, DISP.k8s_request = orig_dir, orig_seen, orig_k8s
+
 
 class TestAlertDispatcherDrillHttp(unittest.TestCase):
     """P2：drill 校验前置(400)不消耗限流、reset 免限流（真实起 dispatcher 服务）。"""
