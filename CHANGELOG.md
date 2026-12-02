@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.3.1 (2026-12-01)
+
+### 体验与工程优化
+- **全站统一中英文同源字体**：改用 `@fontsource/noto-sans-sc`（400/500/600，本地打包、离线/局域网可用），移除纯英文字体；等宽字体 `JetBrains Mono` 仅用于 YAML/JSON、Pod 日志与工具原始返回；确立 **中文最小字号 12px** 底线（[UI_GUIDELINES.md](UI_GUIDELINES.md) 同步更新）。
+- **会话栏瘦身与「问答 / 告警」分类**：新增问答/告警分类切换（严格按 dispatcher/告警来源判定，用户主动提问归问答）、会话标题精简（剥离前缀、提取告警名与命名空间、单行省略 hover 看全文）、删除重复归档区块、已归档高亮与返回活跃提示。
+- **集群资源页**：资源 Tab 全宽单行布局；Events 支持 `实时 / 24h / 7天` 历史归档切换（由 `alert-dispatcher` 定期压缩归档，按 uid 去重、当天 jsonl 跨天 gzip、默认保留 30 天）。
+- **新增常驻 Playwright E2E 巡检** `tests/e2e-smoke.mjs` 与 `npm run test:e2e`（加载真实部署产物 + 浏览器层 mock 后端，四页双分辨率回归，逐项 PASS/FAIL）。
+- 测试：前端单测 84 用例 + 部署护栏 Python 用例全部通过。
+
 ## v1.3.0 (2026-11-30)
 
 ### 安全与认证体系升级
