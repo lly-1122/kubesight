@@ -34,7 +34,7 @@ function CompactBarMetric({
   accentClass?: string;
 }) {
   const tone = metricTone(percent);
-  const clamped = percent !== null ? Math.max(3, Math.min(100, percent)) : 0;
+  const clamped = percent !== null && percent > 0 ? Math.max(3, Math.min(100, percent)) : 0;
   const barColor =
     percent !== null && percent >= 88
       ? 'bg-err'
@@ -44,9 +44,9 @@ function CompactBarMetric({
 
   return (
     <div className="min-w-0" title={detailTitle}>
-      <div className="mb-0.5 flex items-center justify-between gap-1 text-[10.5px]">
+      <div className="mb-1 flex items-center justify-between gap-2 text-[12px]">
         <span className="text-muted">{label}</span>
-        <span className={`font-mono tabular-nums ${tone.text}`}>
+        <span className={`tabular-nums ${tone.text}`}>
           {percent !== null ? `${percent.toFixed(1)}%` : '--'}
         </span>
       </div>
@@ -71,13 +71,13 @@ export function NodeComparisonCard({
   const abnormalCount = sortedNodes.filter((n) => !n.ready || n.pressures.length > 0).length;
 
   return (
-    <div className="flex h-full flex-col overflow-hidden p-4">
+    <div className="flex h-full flex-col overflow-hidden px-4 py-3">
       <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <Server className="h-3.5 w-3.5 text-muted" />
-          <h2 className="text-[12.5px] font-semibold text-ink">节点水位对比</h2>
+        <div className="flex items-center gap-2">
+          <Server className="h-4 w-4 text-muted" />
+          <h2 className="text-[13.5px] font-semibold text-ink">节点水位对比</h2>
           <span
-            className={`rounded px-1.5 py-px font-mono text-[10px] font-medium tabular-nums ${
+            className={`rounded-md px-2 py-0.5 text-[12px] font-medium tabular-nums ${
               abnormalCount > 0
                 ? 'bg-err-soft text-err-ink'
                 : 'bg-ok-soft text-ok-ink'
@@ -87,12 +87,12 @@ export function NodeComparisonCard({
           </span>
         </div>
 
-        <div className="flex items-center gap-2 text-[10.5px] text-muted">
+        <div className="flex items-center gap-2 text-[12px] text-muted">
           {selectedNodeName !== 'ALL' ? (
             <button
               type="button"
               onClick={() => onSelectNode('ALL')}
-              className="ks-tap inline-flex items-center gap-1 rounded-md border border-chart-1/50 bg-info-soft px-2 py-0.5 font-mono text-[10.5px] font-medium text-info-ink hover:opacity-90"
+              className="ks-tap inline-flex items-center gap-1 rounded-md border border-chart-1/50 bg-info-soft px-2 py-0.5 text-[12px] font-medium text-info-ink hover:opacity-90"
             >
               <span>聚焦: {selectedNodeName}</span>
               <X className="h-3 w-3" />
@@ -181,7 +181,7 @@ export function NodeComparisonCard({
                 </div>
 
                 {/* CPU / Memory / Disk Proportional Bars */}
-                <div className="grid grid-cols-3 gap-3 md:col-span-6">
+                <div className="grid grid-cols-3 gap-x-6 gap-y-2 md:col-span-6">
                   <CompactBarMetric
                     label="CPU"
                     percent={node.cpuPercent}

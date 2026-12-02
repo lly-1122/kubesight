@@ -675,6 +675,52 @@ export function MetricWidgetCard({
           ? '全部 NS'
           : namespace;
 
+  const thresholdTooltip = useMemo(() => {
+    const parts: string[] = [];
+    if (widget.description) parts.push(widget.description);
+    if (bottleneck?.subtitle) parts.push(bottleneck.subtitle);
+    if (scopeLabel) parts.push(`范围: ${scopeLabel}`);
+    if (widget.threshold && (widget.threshold.warn !== undefined || widget.threshold.crit !== undefined)) {
+      const th = [
+        widget.threshold.warn !== undefined ? `黄≥${widget.threshold.warn}${widget.unit}` : null,
+        widget.threshold.crit !== undefined ? `红≥${widget.threshold.crit}${widget.unit}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      if (th) parts.push(`阈值: ${th}`);
+    }
+    return parts.join(' | ') || widget.title;
+  }, [bottleneck, scopeLabel, widget.description, widget.threshold, widget.title, widget.unit]);
+
+  const statDisplayParts = useMemo(() => {
+    const formatted = formatMetricValue(effectiveScalar, widget.unit);
+    if (formatted === '--') return { number: '--', suffix: '' };
+    const spaceIdx = formatted.indexOf(' ');
+    if (spaceIdx > 0) {
+      return {
+        number: formatted.slice(0, spaceIdx),
+        suffix: formatted.slice(spaceIdx + 1),
+      };
+    }
+    if (formatted.endsWith('%')) {
+      return {
+        number: formatted.slice(0, -1),
+        suffix: '%',
+      };
+    }
+    return { number: formatted, suffix: '' };
+  }, [effectiveScalar, widget.unit]);
+
+  const statContextHint = useMemo(() => {
+    if (bottleneck?.bottleneckNodeName && nodes.length >= 2 && selectedNodeName === 'ALL') {
+      return `峰值 ${bottleneck.bottleneckNodeName}`;
+    }
+    if (selectedNodeName !== 'ALL') return selectedNodeName;
+    if (widget.scope === 'namespace' && namespace !== 'ALL') return namespace;
+    if (widget.promql.includes('$range')) return formatWindowLabel(timeWindow);
+    return null;
+  }, [bottleneck, namespace, nodes.length, selectedNodeName, timeWindow, widget.promql, widget.scope]);
+
   return (
     <WidgetErrorBoundary title={widget.title}>
       <DashboardCardFrame
@@ -688,105 +734,134 @@ export function MetricWidgetCard({
         onProbePick={onProbePick}
         severity={severity}
       >
-        <div className="flex h-full flex-col justify-between p-3.5">
-          {/* Card Header */}
-          <div className="mb-1.5 flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <h3 className="truncate text-[12.5px] font-semibold text-ink" title={widget.title}>
-                  {widget.title}
-                </h3>
-                {widget.viz !== 'stat' && severityBadge && (
-                  <span
-                    className={`shrink-0 rounded border px-1.5 py-px text-[9.5px] font-medium ${severityBadge.cls}`}
-                  >
-                    {severityBadge.text}
-                  </span>
-                )}
-              </div>
-              {widget.viz !== 'stat' && widget.description && (
-                <p className="mt-0.5 truncate text-[10.5px] text-muted">{widget.description}</p>
+        {widget.viz === 'stat' ? (
+          <div
+            data-widget-viz="stat"
+            data-widget-id={widget.id}
+            title={thresholdTooltip}
+            className="relative flex h-full flex-col justify-between px-4 py-3"
+          >
+            {/* Subtle left severity accent bar only when warning/critical */}
+            {severity !== 'ok' && (
+              <span
+                aria-hidden="true"
+                className={`absolute inset-y-2.5 left-0 w-[3px] rounded-r-full ${
+                  severity === 'crit' ? 'bg-err' : 'bg-warn'
+                }`}
+              />
+            )}
+
+            {/* Row 1: Muted label + restrained status badge */}
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="truncate text-[13px] font-medium text-muted" title={widget.title}>
+                {widget.title}
+              </h3>
+              {severityBadge && (
+                <span
+                  className={`shrink-0 rounded-md border px-2 py-px text-[12px] font-medium ${severityBadge.cls}`}
+                >
+                  {severityBadge.text}
+                </span>
               )}
             </div>
-            {widget.viz !== 'stat' && (
-              <span className="shrink-0 rounded bg-chip px-1.5 py-0.5 font-mono text-[9.5px] text-muted">
-                {scopeLabel}
-              </span>
-            )}
-          </div>
 
-          {/* Body: Error / Loading / Visualization */}
-          {loading && !result ? (
-            <div className="flex flex-1 items-center justify-center text-[11.5px] text-muted">
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin text-chart-1" />
-              <span>查询指标中...</span>
-            </div>
-          ) : result?.error ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-1.5 rounded-lg border border-warn-line/50 bg-well/70 px-3 py-2 text-center">
-              <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-warn-ink">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>指标查询异常</span>
+            {/* Row 2: Bold tabular primary KPI value + concise scope/window tag */}
+            {loading && !result ? (
+              <div className="flex items-center gap-1.5 text-[12px] text-muted">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-chart-1" />
+                <span>查询中...</span>
               </div>
-              <p className="line-clamp-2 max-w-full font-mono text-[10px] text-muted">
-                {result.error}
-              </p>
-              <button
-                type="button"
-                onClick={() => setLocalRetry((n) => n + 1)}
-                className="ks-tap mt-0.5 inline-flex items-center gap-1 rounded border border-line bg-surface px-2 py-0.5 text-[10.5px] text-ink-2 hover:text-ink"
-              >
-                <RefreshCw className="h-3 w-3" />
-                <span>重试</span>
-              </button>
-            </div>
-          ) : widget.viz === 'stat' ? (
-            <div className="flex flex-1 flex-col justify-between">
-              <div className="flex items-center justify-between gap-2 py-0.5">
-                <div className="flex items-baseline gap-1.5">
+            ) : result?.error ? (
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className="inline-flex min-w-0 items-center gap-1 truncate text-[12px] font-medium text-warn-ink"
+                  title={result.error}
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">查询异常</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLocalRetry((n) => n + 1)}
+                  className="ks-tap shrink-0 rounded border border-line bg-surface px-2 py-0.5 text-[12px] text-ink-2 hover:text-ink"
+                >
+                  重试
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline gap-1.5 tabular-nums">
                   <span
-                    className={`font-mono text-[24px] font-semibold tracking-tight tabular-nums leading-none ${valueColorClass}`}
+                    className={`text-[24px] font-semibold tracking-tight leading-none ${valueColorClass}`}
                   >
-                    {formatMetricValue(effectiveScalar, widget.unit)}
+                    {statDisplayParts.number}
                   </span>
-                  {widget.promql.includes('$range') && (
-                    <span className="font-mono text-[10px] text-muted">
-                      ({formatWindowLabel(timeWindow)})
+                  {statDisplayParts.suffix && (
+                    <span className="text-[13px] font-medium text-muted">
+                      {statDisplayParts.suffix}
                     </span>
                   )}
                 </div>
-                {severityBadge && (
+                {statContextHint && (
                   <span
-                    className={`shrink-0 rounded border px-1.5 py-px text-[10px] font-medium ${severityBadge.cls}`}
+                    className="max-w-[120px] truncate rounded bg-chip px-1.5 py-0.5 text-[12px] tabular-nums text-muted"
+                    title={statContextHint}
                   >
-                    {severityBadge.text}
+                    {statContextHint}
                   </span>
                 )}
               </div>
-              <div className="flex items-center justify-between gap-2 text-[10px] text-muted">
-                {bottleneck?.subtitle ? (
-                  <span
-                    className="truncate font-mono text-ink-2"
-                    title={bottleneck.subtitle}
-                  >
-                    {bottleneck.subtitle}
-                  </span>
-                ) : (
-                  <span className="truncate rounded bg-chip px-1.5 py-px font-mono">
-                    {scopeLabel}
-                  </span>
-                )}
-                {widget.threshold && (widget.threshold.warn !== undefined || widget.threshold.crit !== undefined) ? (
-                  <span className="shrink-0 font-mono tabular-nums">
-                    {widget.threshold.warn !== undefined ? `黄≥${widget.threshold.warn}` : ''}
-                    {widget.threshold.warn !== undefined && widget.threshold.crit !== undefined ? ' · ' : ''}
-                    {widget.threshold.crit !== undefined ? `红≥${widget.threshold.crit}` : ''}
-                  </span>
-                ) : (
-                  <span className="truncate">{widget.description || 'Prometheus 实时指标'}</span>
+            )}
+          </div>
+        ) : (
+          <div className="flex h-full flex-col justify-between p-4">
+            {/* Card Header */}
+            <div className="mb-2 flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <h3 className="truncate text-[13.5px] font-semibold text-ink" title={widget.title}>
+                    {widget.title}
+                  </h3>
+                  {severityBadge && (
+                    <span
+                      className={`shrink-0 rounded border px-1.5 py-px text-[12px] font-medium ${severityBadge.cls}`}
+                    >
+                      {severityBadge.text}
+                    </span>
+                  )}
+                </div>
+                {widget.description && (
+                  <p className="mt-0.5 truncate text-[12px] text-muted">{widget.description}</p>
                 )}
               </div>
+              <span className="shrink-0 rounded bg-chip px-2 py-0.5 text-[12px] text-muted">
+                {scopeLabel}
+              </span>
             </div>
-          ) : widget.viz === 'timeseries' ? (
+
+            {/* Body: Error / Loading / Visualization */}
+            {loading && !result ? (
+              <div className="flex flex-1 items-center justify-center text-[12px] text-muted">
+                <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin text-chart-1" />
+                <span>查询指标中...</span>
+              </div>
+            ) : result?.error ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-1.5 rounded-lg border border-warn-line/50 bg-well/70 px-3 py-2 text-center">
+                <div className="flex items-center gap-1.5 text-[12px] font-medium text-warn-ink">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>指标查询异常</span>
+                </div>
+                <p className="line-clamp-2 max-w-full text-[12px] text-muted">{result.error}</p>
+                <button
+                  type="button"
+                  onClick={() => setLocalRetry((n) => n + 1)}
+                  className="ks-tap mt-0.5 inline-flex items-center gap-1 rounded border border-line bg-surface px-2 py-0.5 text-[12px] text-ink-2 hover:text-ink"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : widget.viz === 'timeseries' ? (
             result && result.series.length > 0 ? (
               <div className="flex min-h-0 flex-1 flex-col">
                 <div className="mb-1 flex items-center justify-between text-[11px] tabular-nums">
@@ -871,7 +946,8 @@ export function MetricWidgetCard({
                     : Math.max(...result.topItems.map((x) => x.value), 1);
                 return result.topItems.map((item, idx) => {
                   const rowSev = evaluateThreshold(item.value, widget.threshold);
-                  const pct = Math.max(4, Math.min(100, (item.value / maxVal) * 100));
+                  const pct =
+                    item.value > 0 ? Math.max(3, Math.min(100, (item.value / maxVal) * 100)) : 0;
                   const barColor =
                     rowSev === 'crit'
                       ? 'bg-err'
@@ -927,11 +1003,12 @@ export function MetricWidgetCard({
               })()}
             </div>
           ) : (
-            <div className="flex flex-1 items-center justify-center rounded-lg bg-well/60 text-[11.5px] text-muted">
+            <div className="flex flex-1 items-center justify-center rounded-lg bg-well/60 text-[12px] text-muted">
               当前筛选条件下暂无匹配指标数据
             </div>
           )}
-        </div>
+          </div>
+        )}
       </DashboardCardFrame>
     </WidgetErrorBoundary>
   );

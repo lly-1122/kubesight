@@ -22,6 +22,7 @@ import path from 'node:path';
 const BASE = (process.env.E2E_BASE_URL || 'http://192.168.1.150').replace(/\/$/, '');
 const SHOT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'kubesight-e2e-'));
 const VIEWPORTS = [
+  { w: 1920, h: 1080, tag: '1920x1080' },
   { w: 1440, h: 900, tag: '1440x900' },
   { w: 1280, h: 720, tag: '1280x720' },
 ];
@@ -52,7 +53,11 @@ const SESSIONS = [
   { id: 'q2', name: '检查节点 CPU 水位', user_id: 'e2e', agent_id: 'kagent__kagent__sre-orchestrator', created_at: iso(now - 700000), updated_at: iso(now - 300000), source: 'user' },
   { id: 'a1', name: '告警 · NodeClockSkewDetected (monitoring)', user_id: 'e2e', agent_id: 'kagent__kagent__auto-ops-agent', created_at: iso(now - 800000), updated_at: iso(now - 60000), source: 'dispatcher' },
 ];
-const AGENT = [{ id: 'kagent__kagent__sre-orchestrator', agent: { metadata: { name: 'sre-orchestrator', namespace: 'kagent' } }, tools: [] }];
+const AGENT = [
+  { id: 'kagent__kagent__sre-orchestrator', agent: { metadata: { name: 'sre-orchestrator', namespace: 'kagent' } }, deploymentReady: true, tools: [] },
+  { id: 'kagent__kagent__auto-ops-agent', agent: { metadata: { name: 'auto-ops-agent', namespace: 'kagent' } }, deploymentReady: true, tools: [] },
+  { id: 'kagent__kagent__my-first-k8s-agent', agent: { metadata: { name: 'my-first-k8s-agent', namespace: 'kagent' } }, deploymentReady: true, tools: [] },
+];
 const ARCHIVE_EVENTS = [
   { uid: 'e1', namespace: 'biz-test', type: 'Warning', reason: 'BackOff', object: 'Pod/demo-biz', message: 'Back-off restarting failed container (CrashLoopBackOff)', count: 5, lastTimestamp: iso(now - 3600000), ts: Math.floor((now - 3600000) / 1000) },
   { uid: 'e2', namespace: 'monitoring', type: 'Warning', reason: 'NodeClockSkewDetected', object: 'Node/gpu-1', message: 'Clock skew detected', count: 2, lastTimestamp: iso(now - 7200000), ts: Math.floor((now - 7200000) / 1000) },
@@ -87,8 +92,17 @@ async function mockHandler(route) {
     if (p.startsWith('/api/sessions') && p.includes('/tasks')) return json(route, []);
     if (p.startsWith('/api/sessions')) return json(route, SESSIONS);
     if (p.startsWith('/api/a2a')) return route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: 'data: {}\n\n' });
-    if (p === '/prom/api/v1/alerts') return json(route, { status: 'success', data: { alerts: [{ labels: { alertname: 'DemoBusinessFiring', severity: 'warning', namespace: 'biz-test', business: 'true' }, state: 'firing', annotations: {} }] } });
-    if (p === '/prom/api/v1/query_range') return json(route, { status: 'success', data: { result: [{ values: [[Math.floor(now / 1000), '1']] }] } });
+    if (p === '/prom/api/v1/alerts') return json(route, { status: 'success', data: { alerts: [{ labels: { alertname: 'DemoBusinessFiring', severity: 'warning', namespace: 'biz-test', business: 'true' }, state: 'firing', annotations: { summary: 'Demo business alert summary for e2e check' } }] } });
+    if (p === '/prom/api/v1/query_range') {
+      const q = url.searchParams.get('query') || '';
+      const baseSec = Math.floor(now / 1000);
+      const isNet = /node_network_/.test(q);
+      const pts = Array.from({ length: 12 }, (_, idx) => [
+        baseSec - (11 - idx) * 300,
+        isNet ? String(18432 + idx * 1024) : String(12 + (idx % 4) * 3.2),
+      ]);
+      return json(route, { status: 'success', data: { result: [{ metric: {}, values: pts }] } });
+    }
     if (p === '/prom/api/v1/query') {
       const q = url.searchParams.get('query') || '';
       if (/count by \(namespace\).*kube_pod_info/.test(q)) {
@@ -97,6 +111,16 @@ async function mockHandler(route) {
           { metric: { namespace: 'monitoring' }, value: [now / 1000, '7'] },
           { metric: { namespace: 'demo-biz' }, value: [now / 1000, '5'] },
           { metric: { namespace: 'kagent' }, value: [now / 1000, '3'] },
+        ] } });
+      }
+      if (/kube_node_info/.test(q) && !/and on/.test(q)) {
+        return json(route, { status: 'success', data: { result: [
+          { metric: { node: 'node-1', internal_ip: '10.0.0.10' }, value: [now / 1000, '1'] },
+        ] } });
+      }
+      if (/container_cpu_cfs_throttled_periods_total/.test(q)) {
+        return json(route, { status: 'success', data: { result: [
+          { metric: { namespace: 'biz-test', pod: 'demo-biz-7d9' }, value: [now / 1000, '0'] },
         ] } });
       }
       if (/by \(phase\)/.test(q)) return json(route, { status: 'success', data: { result: [{ metric: { phase: 'Running' }, value: [now / 1000, '12'] }] } });
@@ -170,13 +194,120 @@ async function run() {
 
         if (name === 'overview') {
           const card = await page.evaluate(() => {
-            const btns = [...document.querySelectorAll('button[title$="命名空间 Pod"]')];
+            const btns = [...document.querySelectorAll('button[title*="命名空间 Pod"]')];
             const cont = btns[0] ? btns[0].closest('.overflow-hidden') : null;
             const cb = cont ? cont.getBoundingClientRect().bottom : null;
             const clipped = btns.filter((b) => { const r = b.getBoundingClientRect(); return cb != null && r.bottom > cb + 1; }).length;
             return { count: btns.length, clipped };
           });
-          record(`${vp.tag} overview`, '命名空间负载分布无裁切(≤Top3, 无半行)', card.count === 3 && card.clipped === 0, `items=${card.count}, clipped=${card.clipped}`);
+          record(`${vp.tag} overview`, '命名空间负载分布无裁切(≤Top5, 无半行)', card.count >= 4 && card.count <= 5 && card.clipped === 0, `items=${card.count}, clipped=${card.clipped}`);
+
+          if (vp.w >= 1440) {
+            const view1Audit = await page.evaluate(() => {
+              const cards = [...document.querySelectorAll('.ks-dash-card')];
+              const cardOverflow = [];
+              for (const c of cards) {
+                const body = c.querySelector('.min-h-0.flex-1');
+                if (body && body.scrollHeight > body.clientHeight + 2) {
+                  cardOverflow.push(`frame:${body.scrollHeight}>${body.clientHeight}`);
+                }
+                const scrollables = [...c.querySelectorAll('.overflow-y-auto')];
+                for (const s of scrollables) {
+                  if (s.scrollHeight > s.clientHeight + 2) {
+                    cardOverflow.push(`scroll:${s.scrollHeight}>${s.clientHeight}`);
+                  }
+                }
+              }
+              const statCards = [...document.querySelectorAll('[data-widget-viz="stat"]')];
+              const statHeights = statCards.map((el) => Math.round(el.closest('.ks-dash-card')?.getBoundingClientRect().height || el.getBoundingClientRect().height));
+              const statHasPlaceholder = statCards.some((el) => el.innerText.includes('--'));
+              const quickBtns = [...document.querySelectorAll('button')].filter((b) =>
+                ['集群全面巡检', 'biz-test 核查', '控制面自检', 'Warning 风险梳理'].some((t) => b.innerText.includes(t)),
+              );
+              const agentsCard = quickBtns[0]?.closest('.ks-dash-card');
+              const agentsBottom = agentsCard ? agentsCard.getBoundingClientRect().bottom : 0;
+              const quickClipped = quickBtns.filter((b) => b.getBoundingClientRect().bottom > agentsBottom + 1).length;
+              return {
+                cardCount: cards.length,
+                cardOverflow,
+                statCount: statCards.length,
+                statHeights,
+                statHasPlaceholder,
+                quickCount: quickBtns.length,
+                quickClipped,
+              };
+            });
+            record(
+              `${vp.tag} overview`,
+              '总览视图全部卡片零裁切(scrollHeight<=clientHeight+2)',
+              view1Audit.cardCount === 9 && view1Audit.cardOverflow.length === 0 && view1Audit.quickCount === 4 && view1Audit.quickClipped === 0,
+              `cards=${view1Audit.cardCount}, overflow=${view1Audit.cardOverflow.join(',') || 'none'}, quick=${view1Audit.quickCount}(clipped=${view1Audit.quickClipped})`,
+            );
+            record(
+              `${vp.tag} overview`,
+              '第二行健康状态卡高度<105px且数据有效',
+              view1Audit.statCount === 4 && view1Audit.statHeights.every((h) => h >= 72 && h < 105) && !view1Audit.statHasPlaceholder,
+              `heights=${view1Audit.statHeights.join('/')}, placeholder=${view1Audit.statHasPlaceholder}`,
+            );
+
+            // 验证 + 新建 按钮与 ⋯ 菜单可用
+            const newBtn = page.getByRole('button', { name: '新建', exact: true });
+            const newVisible = await newBtn.isVisible();
+            let createFlowOk = false;
+            if (newVisible) {
+              await newBtn.click();
+              await page.waitForTimeout(250);
+              const inputVisible = await page.getByPlaceholder('输入视图名称').isVisible();
+              if (inputVisible) {
+                await page.getByPlaceholder('输入视图名称').press('Escape');
+                await page.waitForTimeout(150);
+              }
+              const moreBtn = page.getByRole('button', { name: '仪表盘更多操作' });
+              await moreBtn.click();
+              await page.waitForTimeout(200);
+              const menuVisible = await page.getByRole('menuitem', { name: /自定义布局/ }).isVisible();
+              if (menuVisible) await page.keyboard.press('Escape');
+              createFlowOk = inputVisible && menuVisible;
+            }
+            record(`${vp.tag} overview`, '+新建与⋯更多菜单链路可用', newVisible && createFlowOk);
+
+            // 切换到「性能与容量预警」视图校验细节
+            await page.getByRole('tab', { name: '性能与容量预警' }).click();
+            await page.waitForTimeout(1800);
+            const capAudit = await page.evaluate(() => {
+              const cards = [...document.querySelectorAll('.ks-dash-card')];
+              const cardOverflow = [];
+              for (const c of cards) {
+                const body = c.querySelector('.min-h-0.flex-1');
+                if (body && body.scrollHeight > body.clientHeight + 2) {
+                  cardOverflow.push(`${body.scrollHeight}>${body.clientHeight}`);
+                }
+              }
+              const netCard = cards.find((c) => c.innerText.includes('节点网络吞吐速率'));
+              const netHasUnit = netCard ? /[KM]B\/s/.test(netCard.innerHTML) : false;
+              const throttleCard = cards.find((c) => c.innerText.includes('容器 CPU 限流率 Top 5'));
+              let zeroBarWidth = -1;
+              if (throttleCard) {
+                const zeroBar = throttleCard.querySelector('.bg-\\[var\\(--ks-track\\)\\] > div');
+                if (zeroBar) zeroBarWidth = Math.round(zeroBar.getBoundingClientRect().width);
+              }
+              const nodeCard = cards.find((c) => c.innerText.includes('节点水位对比'));
+              const nodeCardH = nodeCard ? Math.round(nodeCard.getBoundingClientRect().height) : 0;
+              return {
+                cardCount: cards.length,
+                cardOverflow,
+                netHasUnit,
+                zeroBarWidth,
+                nodeCardH,
+              };
+            });
+            record(
+              `${vp.tag} capacity`,
+              '性能与容量预警视图零裁切+网络单位+0%进度条宽度为0',
+              capAudit.cardCount === 9 && capAudit.cardOverflow.length === 0 && capAudit.netHasUnit && capAudit.zeroBarWidth === 0 && capAudit.nodeCardH > 0 && capAudit.nodeCardH < 150,
+              `cards=${capAudit.cardCount}, overflow=${capAudit.cardOverflow.length}, netUnit=${capAudit.netHasUnit}, zeroBarW=${capAudit.zeroBarWidth}, nodeH=${capAudit.nodeCardH}`,
+            );
+          }
         }
         if (name === 'chat') {
           const cat = page.getByTestId('session-cat-toggle');

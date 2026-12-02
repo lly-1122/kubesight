@@ -19,6 +19,7 @@ import { useEffect, useState } from 'react';
 import {
   BUILTIN_WIDGET_CATALOG,
   PRESET_METRIC_CATALOG,
+  getDefaultSizeForViz,
   type MetricWidgetDefinition,
 } from '@/lib/dashboardConfig';
 import {
@@ -191,12 +192,7 @@ export function WidgetLibraryDrawer({
       setFormError(error);
       return;
     }
-    const defaultSize =
-      viz === 'stat'
-        ? { w: 3, h: 2, minW: 2, minH: 2 }
-        : viz === 'timeseries'
-          ? { w: 6, h: 4, minW: 4, minH: 3 }
-          : { w: 6, h: 5, minW: 4, minH: 4 };
+    const defaultSize = getDefaultSizeForViz(viz);
     const id = editingId || `custom:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const def: MetricWidgetDefinition = {
       id,

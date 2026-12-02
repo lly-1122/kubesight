@@ -1,7 +1,19 @@
 import type { MetricScope, MetricThreshold, MetricUnit, MetricVizType } from './promCustomApi.ts';
 
-export const DASHBOARD_SCHEMA_VERSION = 2;
+export const DASHBOARD_SCHEMA_VERSION = 6;
 export const DASHBOARD_STORAGE_KEY = 'ks-custom-dashboard-v1';
+
+export const DASHBOARD_GRID_ROW_HEIGHT = 20;
+export const DASHBOARD_GRID_MARGIN_Y = 14;
+
+export function getDefaultSizeForViz(
+  viz: MetricVizType,
+): { w: number; h: number; minW: number; minH: number } {
+  if (viz === 'stat') return { w: 3, h: 3, minW: 2, minH: 3 };
+  if (viz === 'timeseries') return { w: 6, h: 8, minW: 4, minH: 6 };
+  if (viz === 'kagent_pods') return { w: 5, h: 12, minW: 4, minH: 9 };
+  return { w: 6, h: 10, minW: 4, minH: 8 };
+}
 
 export type BuiltinWidgetId =
   | 'builtin:gauges'
@@ -74,7 +86,7 @@ export interface DashboardViewConfig {
 }
 
 export interface DashboardStorageV1 {
-  schemaVersion: 2;
+  schemaVersion: number;
   activeViewId: string;
   views: DashboardViewConfig[];
   customWidgets: MetricWidgetDefinition[];
@@ -86,63 +98,63 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetMeta[] = [
     category: 'builtin',
     title: '集群资源水位',
     description: 'CPU / 内存 / 根分区磁盘三合一刻度表盘（多节点自动防均值掩盖）',
-    defaultSize: { w: 5, h: 4, minW: 4, minH: 3 },
+    defaultSize: { w: 5, h: 9, minW: 4, minH: 8 },
   },
   {
     id: 'builtin:workloads',
     category: 'builtin',
     title: '工作负载健康分布',
     description: 'Pod 运行/完成/异常环形分布图与 Deployment 可用度',
-    defaultSize: { w: 4, h: 4, minW: 3, minH: 3 },
+    defaultSize: { w: 4, h: 9, minW: 3, minH: 8 },
   },
   {
     id: 'builtin:namespaces',
     category: 'builtin',
     title: '命名空间负载分布',
-    description: '各命名空间 Pod 密度条、业务告警与待办审批计数',
-    defaultSize: { w: 3, h: 4, minW: 3, minH: 3 },
+    description: '各命名空间 Pod 密度与占比分布 Top 5（点击直达资源明细）',
+    defaultSize: { w: 3, h: 9, minW: 3, minH: 8 },
   },
   {
     id: 'builtin:node_comparison',
     category: 'builtin',
     title: '节点水位对比',
     description: '多节点 Ready/压力状态、CPU/内存/磁盘/Load/Pod 密度矩阵，点击单行聚焦节点',
-    defaultSize: { w: 12, h: 3, minW: 6, minH: 2 },
+    defaultSize: { w: 12, h: 4, minW: 6, minH: 4 },
   },
   {
     id: 'builtin:cpu_mem_trend',
     category: 'builtin',
     title: 'CPU 与内存趋势',
     description: '集群/单节点 CPU 与内存双曲线平滑时序图（多节点支持峰值参考）',
-    defaultSize: { w: 6, h: 4, minW: 4, minH: 3 },
+    defaultSize: { w: 6, h: 8, minW: 4, minH: 6 },
   },
   {
     id: 'builtin:network_trend',
     category: 'builtin',
     title: '节点网络吞吐速率',
     description: '网卡入站/出站实时吞吐双曲线时序图（联动顶部节点筛选）',
-    defaultSize: { w: 6, h: 4, minW: 4, minH: 3 },
+    defaultSize: { w: 6, h: 8, minW: 4, minH: 6 },
   },
   {
     id: 'builtin:pod_hotspots',
     category: 'builtin',
     title: 'Pod 资源消耗热点排行',
     description: 'CPU 毫核与内存工作集 Top 5 排行，联动节点与命名空间筛选',
-    defaultSize: { w: 7, h: 5, minW: 5, minH: 4 },
+    defaultSize: { w: 7, h: 12, minW: 5, minH: 9 },
   },
   {
     id: 'builtin:alerts',
     category: 'builtin',
     title: '实时告警与排障记录',
     description: 'Prometheus 实时告警与历史自动排障记录切换卡片',
-    defaultSize: { w: 6, h: 4, minW: 4, minH: 3 },
+    defaultSize: { w: 6, h: 10, minW: 4, minH: 8 },
   },
   {
     id: 'builtin:agents',
     category: 'builtin',
     title: '智能体与一键巡检',
     description: '在线 SRE 智能体入口与常用巡检快捷指令',
-    defaultSize: { w: 6, h: 4, minW: 4, minH: 3 },
+    defaultSize: { w: 6, h: 10, minW: 4, minH: 8 },
   },
 ];
 
@@ -160,7 +172,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     scope: 'namespace',
     threshold: { warn: 1, crit: 5 },
     zeroWhenEmpty: true,
-    defaultSize: { w: 3, h: 2, minW: 2, minH: 2 },
+    defaultSize: { w: 3, h: 3, minW: 2, minH: 3 },
   },
   {
     id: 'preset:oom_killed',
@@ -176,7 +188,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     scope: 'namespace',
     threshold: { warn: 1, crit: 2 },
     zeroWhenEmpty: true,
-    defaultSize: { w: 3, h: 2, minW: 2, minH: 2 },
+    defaultSize: { w: 3, h: 3, minW: 2, minH: 3 },
   },
   {
     id: 'preset:deploy_unavail',
@@ -189,7 +201,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     scope: 'namespace',
     threshold: { warn: 1, crit: 2 },
     zeroWhenEmpty: true,
-    defaultSize: { w: 3, h: 2, minW: 2, minH: 2 },
+    defaultSize: { w: 3, h: 3, minW: 2, minH: 3 },
   },
   {
     id: 'preset:abnormal_pods',
@@ -204,7 +216,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     scope: 'namespace',
     threshold: { warn: 1, crit: 2 },
     zeroWhenEmpty: true,
-    defaultSize: { w: 3, h: 2, minW: 2, minH: 2 },
+    defaultSize: { w: 3, h: 3, minW: 2, minH: 3 },
   },
   {
     id: 'preset:cpu_throttling_top5',
@@ -217,7 +229,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     unit: '%',
     scope: 'namespace',
     threshold: { warn: 10, crit: 25 },
-    defaultSize: { w: 6, h: 5, minW: 4, minH: 4 },
+    defaultSize: { w: 6, h: 10, minW: 4, minH: 8 },
   },
   {
     id: 'preset:mem_limit_ratio_top5',
@@ -230,7 +242,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     unit: '%',
     scope: 'namespace',
     threshold: { warn: 75, crit: 90 },
-    defaultSize: { w: 6, h: 5, minW: 4, minH: 4 },
+    defaultSize: { w: 6, h: 10, minW: 4, minH: 8 },
   },
   {
     id: 'preset:root_disk_usage',
@@ -244,7 +256,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     scope: 'cluster',
     bottleneckField: 'diskPercent',
     threshold: { warn: 75, crit: 88 },
-    defaultSize: { w: 6, h: 2, minW: 3, minH: 2 },
+    defaultSize: { w: 6, h: 3, minW: 3, minH: 3 },
   },
   {
     id: 'preset:mem_request_ratio',
@@ -258,7 +270,7 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     scope: 'cluster',
     bottleneckField: 'memRequestPercent',
     threshold: { warn: 75, crit: 90 },
-    defaultSize: { w: 6, h: 2, minW: 3, minH: 2 },
+    defaultSize: { w: 6, h: 3, minW: 3, minH: 3 },
   },
   {
     id: 'preset:kagent_resources',
@@ -273,35 +285,35 @@ export const PRESET_METRIC_CATALOG: MetricWidgetDefinition[] = [
     unit: 'MiB',
     scope: 'cluster',
     threshold: { warn: 1536, crit: 2560 },
-    defaultSize: { w: 5, h: 5, minW: 4, minH: 4 },
+    defaultSize: { w: 5, h: 12, minW: 4, minH: 9 },
   },
 ];
 
 export function buildPresetOverviewLayout(): DashboardGridItem[] {
   return [
-    { i: 'builtin:gauges', x: 0, y: 0, w: 5, h: 4, minW: 4, minH: 3 },
-    { i: 'builtin:workloads', x: 5, y: 0, w: 4, h: 4, minW: 3, minH: 3 },
-    { i: 'builtin:namespaces', x: 9, y: 0, w: 3, h: 4, minW: 3, minH: 3 },
-    { i: 'preset:pod_restarts_1h', x: 0, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'preset:oom_killed', x: 3, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'preset:deploy_unavail', x: 6, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'preset:abnormal_pods', x: 9, y: 4, w: 3, h: 2, minW: 2, minH: 2 },
-    { i: 'builtin:alerts', x: 0, y: 6, w: 6, h: 4, minW: 4, minH: 3 },
-    { i: 'builtin:agents', x: 6, y: 6, w: 6, h: 4, minW: 4, minH: 3 },
+    { i: 'builtin:gauges', x: 0, y: 0, w: 5, h: 9, minW: 4, minH: 8 },
+    { i: 'builtin:workloads', x: 5, y: 0, w: 4, h: 9, minW: 3, minH: 8 },
+    { i: 'builtin:namespaces', x: 9, y: 0, w: 3, h: 9, minW: 3, minH: 8 },
+    { i: 'preset:pod_restarts_1h', x: 0, y: 9, w: 3, h: 3, minW: 2, minH: 3 },
+    { i: 'preset:oom_killed', x: 3, y: 9, w: 3, h: 3, minW: 2, minH: 3 },
+    { i: 'preset:deploy_unavail', x: 6, y: 9, w: 3, h: 3, minW: 2, minH: 3 },
+    { i: 'preset:abnormal_pods', x: 9, y: 9, w: 3, h: 3, minW: 2, minH: 3 },
+    { i: 'builtin:alerts', x: 0, y: 12, w: 6, h: 10, minW: 4, minH: 8 },
+    { i: 'builtin:agents', x: 6, y: 12, w: 6, h: 10, minW: 4, minH: 8 },
   ];
 }
 
 export function buildPresetCapacityLayout(): DashboardGridItem[] {
   return [
-    { i: 'builtin:node_comparison', x: 0, y: 0, w: 12, h: 3, minW: 6, minH: 2 },
-    { i: 'preset:root_disk_usage', x: 0, y: 3, w: 6, h: 2, minW: 3, minH: 2 },
-    { i: 'preset:mem_request_ratio', x: 6, y: 3, w: 6, h: 2, minW: 3, minH: 2 },
-    { i: 'builtin:cpu_mem_trend', x: 0, y: 5, w: 6, h: 4, minW: 4, minH: 3 },
-    { i: 'builtin:network_trend', x: 6, y: 5, w: 6, h: 4, minW: 4, minH: 3 },
-    { i: 'preset:cpu_throttling_top5', x: 0, y: 9, w: 6, h: 5, minW: 4, minH: 4 },
-    { i: 'preset:mem_limit_ratio_top5', x: 6, y: 9, w: 6, h: 5, minW: 4, minH: 4 },
-    { i: 'builtin:pod_hotspots', x: 0, y: 14, w: 7, h: 5, minW: 5, minH: 4 },
-    { i: 'preset:kagent_resources', x: 7, y: 14, w: 5, h: 5, minW: 4, minH: 4 },
+    { i: 'builtin:node_comparison', x: 0, y: 0, w: 12, h: 4, minW: 6, minH: 4 },
+    { i: 'preset:root_disk_usage', x: 0, y: 4, w: 6, h: 3, minW: 3, minH: 3 },
+    { i: 'preset:mem_request_ratio', x: 6, y: 4, w: 6, h: 3, minW: 3, minH: 3 },
+    { i: 'builtin:cpu_mem_trend', x: 0, y: 7, w: 6, h: 8, minW: 4, minH: 6 },
+    { i: 'builtin:network_trend', x: 6, y: 7, w: 6, h: 8, minW: 4, minH: 6 },
+    { i: 'preset:cpu_throttling_top5', x: 0, y: 15, w: 6, h: 10, minW: 4, minH: 8 },
+    { i: 'preset:mem_limit_ratio_top5', x: 6, y: 15, w: 6, h: 10, minW: 4, minH: 8 },
+    { i: 'builtin:pod_hotspots', x: 0, y: 25, w: 7, h: 12, minW: 5, minH: 9 },
+    { i: 'preset:kagent_resources', x: 7, y: 25, w: 5, h: 12, minW: 4, minH: 9 },
   ];
 }
 
@@ -390,7 +402,7 @@ function sanitizeGridItem(raw: unknown): DashboardGridItem | null {
     x: Math.max(0, Math.min(11, Math.round(x))),
     y: Math.max(0, Math.round(y)),
     w: Math.max(2, Math.min(12, Math.round(w))),
-    h: Math.max(2, Math.min(16, Math.round(h))),
+    h: Math.max(2, Math.min(24, Math.round(h))),
   };
   if (Number.isFinite(Number(obj.minW))) item.minW = Math.max(2, Math.round(Number(obj.minW)));
   if (Number.isFinite(Number(obj.minH))) item.minH = Math.max(2, Math.round(Number(obj.minH)));
@@ -419,12 +431,7 @@ function sanitizeCustomWidget(raw: unknown): MetricWidgetDefinition | null {
       };
     }
   }
-  const defaultSize =
-    viz === 'stat'
-      ? { w: 3, h: 2, minW: 2, minH: 2 }
-      : viz === 'timeseries'
-        ? { w: 6, h: 4, minW: 4, minH: 3 }
-        : { w: 6, h: 5, minW: 4, minH: 4 };
+  const defaultSize = getDefaultSizeForViz(viz);
   return {
     id: obj.id,
     category: 'custom',
@@ -440,6 +447,23 @@ function sanitizeCustomWidget(raw: unknown): MetricWidgetDefinition | null {
   };
 }
 
+function rescaleLegacyLayoutToFineGrid(
+  items: DashboardGridItem[],
+  customWidgets: MetricWidgetDefinition[],
+): DashboardGridItem[] {
+  return items.map((it) => {
+    const def = getDefaultSizeForWidget(it.i, customWidgets);
+    const scaledH = Math.max(def.minH, Math.min(24, Math.round(it.h * 2)));
+    return {
+      ...it,
+      y: Math.max(0, Math.round(it.y * 2)),
+      h: Math.max(def.h, scaledH),
+      minW: def.minW,
+      minH: def.minH,
+    };
+  });
+}
+
 export function validateAndMigrateDashboardConfig(raw: unknown): {
   config: DashboardStorageV1;
   migrated?: boolean;
@@ -451,13 +475,15 @@ export function validateAndMigrateDashboardConfig(raw: unknown): {
   }
   const obj = raw as Record<string, unknown>;
   const ver = obj.schemaVersion;
-  if (ver !== 1 && ver !== DASHBOARD_SCHEMA_VERSION) {
+  const isSupportedLegacy =
+    typeof ver === 'number' && Number.isInteger(ver) && ver >= 1 && ver < DASHBOARD_SCHEMA_VERSION;
+  if (!isSupportedLegacy && ver !== DASHBOARD_SCHEMA_VERSION) {
     return {
       config: fallback,
-      error: `不支持的配置版本号：${String(ver ?? '未知')}（当前支持 v1 / v${DASHBOARD_SCHEMA_VERSION}）`,
+      error: `不支持的配置版本号：${String(ver ?? '未知')}（当前支持 v1–v${DASHBOARD_SCHEMA_VERSION}）`,
     };
   }
-  const isFromV1 = ver === 1;
+  const isLegacy = isSupportedLegacy;
 
   if (!Array.isArray(obj.views) || obj.views.length === 0) {
     return { config: fallback, error: '配置缺少有效的视图列表 (views)' };
@@ -500,17 +526,19 @@ export function validateAndMigrateDashboardConfig(raw: unknown): {
     const presetKey =
       v.presetKey === 'overview' || v.presetKey === 'capacity' ? v.presetKey : undefined;
 
-    // Seamless v1 -> v2 migration for built-in capacity view
-    if (isFromV1 && (v.id === 'view-capacity' || presetKey === 'capacity')) {
-      if (name === '单机性能与容量预警') {
+    // Seamless migration from coarse-grid versions (v1-v5) -> fine-grid v6
+    if (isLegacy) {
+      if (v.id === 'view-overview' || presetKey === 'overview') {
+        name = '总览与故障急救';
+        description = '核心集群水位、隐性重启/OOM 急救指标与实时告警巡检';
+        layout = buildPresetOverviewLayout();
+      } else if (v.id === 'view-capacity' || presetKey === 'capacity') {
         name = '性能与容量预警';
-      }
-      description = '多节点水位对比、CPU 限流卡顿定位与集群容量瓶颈预警';
-      if (!layout.some((it) => it.i === 'builtin:node_comparison')) {
-        layout = [
-          { i: 'builtin:node_comparison', x: 0, y: 0, w: 12, h: 3, minW: 6, minH: 2 },
-          ...layout.map((it) => ({ ...it, y: it.y + 3 })),
-        ];
+        description = '多节点水位对比、CPU 限流卡顿定位与集群容量瓶颈预警';
+        layout = buildPresetCapacityLayout();
+      } else {
+        // Preserve user custom views and rescale their row coordinates & heights to fine grid
+        layout = rescaleLegacyLayoutToFineGrid(layout, customWidgets);
       }
     }
 
@@ -541,7 +569,7 @@ export function validateAndMigrateDashboardConfig(raw: unknown): {
       : parsedViews[0].id;
 
   return {
-    migrated: isFromV1,
+    migrated: isLegacy,
     config: {
       schemaVersion: DASHBOARD_SCHEMA_VERSION,
       activeViewId,

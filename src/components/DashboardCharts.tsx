@@ -85,9 +85,9 @@ export function RadialGauge({
       onMouseLeave={() => setHovered(false)}
       disabled={!onAction}
       title={tooltipText}
-      className="ks-tap group flex flex-col items-center rounded-xl px-1.5 py-2 text-center transition-colors hover:bg-chip/75 disabled:cursor-default"
+      className="ks-tap group flex flex-col items-center rounded-xl px-1.5 py-1.5 text-center transition-colors hover:bg-chip/75 disabled:cursor-default"
     >
-      <div className="relative aspect-[136/114] w-full max-w-[132px]">
+      <div className="relative aspect-[136/114] w-full max-w-[152px]">
         <svg
           viewBox={`0 0 ${vw} ${vh}`}
           className="h-full w-full overflow-visible"
@@ -118,7 +118,7 @@ export function RadialGauge({
             x={cx - 51}
             y={cy + 34}
             textAnchor="middle"
-            className="fill-muted font-mono text-[9.5px]"
+            className="fill-muted text-[9.5px] tabular-nums"
             opacity="0.85"
           >
             0
@@ -127,7 +127,7 @@ export function RadialGauge({
             x={cx}
             y={cy - 54}
             textAnchor="middle"
-            className="fill-muted font-mono text-[9.5px]"
+            className="fill-muted text-[9.5px] tabular-nums"
             opacity="0.85"
           >
             50
@@ -136,7 +136,7 @@ export function RadialGauge({
             x={cx + 51}
             y={cy + 34}
             textAnchor="middle"
-            className="fill-muted font-mono text-[9.5px]"
+            className="fill-muted text-[9.5px] tabular-nums"
             opacity="0.85"
           >
             100
@@ -168,23 +168,22 @@ export function RadialGauge({
               strokeDasharray={`${filledLength} ${circumference}`}
               transform={`rotate(150 ${cx} ${cy})`}
               style={{
-                filter: hovered ? `drop-shadow(0 0 6px ${strokeColor})` : 'none',
-                transition: 'stroke-width 180ms ease, stroke 250ms ease, filter 180ms ease',
+                transition: 'stroke-width 180ms ease, stroke 250ms ease',
               }}
             />
           )}
           {/* Center Percentage Readout — SVG text scales 1:1 with ring at every viewport */}
           <text
             x={cx}
-            y={cy + 6}
+            y={cy + 7}
             textAnchor="middle"
             className="fill-ink font-semibold tabular-nums"
           >
-            <tspan fontSize="16" letterSpacing="-0.02em">
+            <tspan fontSize="19" letterSpacing="-0.02em">
               {animatedPercent !== null ? clamped.toFixed(1) : '--'}
             </tspan>
             {animatedPercent !== null && (
-              <tspan dx="1.5" fontSize="10" className="fill-muted font-medium">
+              <tspan dx="1.5" fontSize="11" className="fill-muted font-medium">
                 %
               </tspan>
             )}
@@ -192,13 +191,13 @@ export function RadialGauge({
         </svg>
       </div>
 
-      <span className="mt-1 text-[12px] font-medium text-ink transition-colors group-hover:text-ink">
+      <span className="mt-1 text-[13px] font-medium text-ink transition-colors">
         {label}
       </span>
 
-      <span className="mt-0.5 h-[17px] max-w-full truncate font-mono text-[11px] font-medium tabular-nums text-muted">
+      <span className="mt-0.5 max-w-full truncate text-[12px] font-medium tabular-nums text-muted">
         {hovered && onAction ? (
-          <span className="font-sans font-medium text-chart-1">{actionHint} →</span>
+          <span className="font-medium text-chart-1">{actionHint} →</span>
         ) : (
           usageText || '--'
         )}
@@ -227,9 +226,9 @@ export function PodDonutChart({
 }: PodDonutChartProps) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
 
-  const size = 90;
-  const baseStroke = 8.5;
-  const r = (size - 11) / 2;
+  const size = 106;
+  const baseStroke = 9.5;
+  const r = (size - 12) / 2;
   const cx = size / 2;
   const cy = size / 2;
   const c = 2 * Math.PI * r;
@@ -340,7 +339,6 @@ export function PodDonutChart({
                   onMouseLeave={() => setHoveredKey(null)}
                   style={{
                     opacity: isDimmed ? 0.35 : 1,
-                    filter: isHighlighted ? `drop-shadow(0 0 5px ${s.color})` : 'none',
                     transition:
                       'stroke-dasharray 450ms cubic-bezier(0.22, 1, 0.36, 1), stroke-dashoffset 450ms ease, stroke-width 160ms ease, opacity 160ms ease',
                   }}
@@ -353,45 +351,53 @@ export function PodDonutChart({
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
           {hoveredSeg ? (
             <>
-              <span className="text-[16px] font-semibold tracking-tight tabular-nums text-ink">
+              <span className="text-[19px] font-semibold tracking-tight tabular-nums text-ink">
                 {hoveredSeg.pct}%
               </span>
-              <span className="text-[10px] font-medium text-ink-2">{hoveredSeg.label}</span>
+              <span className="text-[12px] font-medium text-ink-2">{hoveredSeg.label}</span>
             </>
           ) : (
             <>
-              <span className="text-[18px] font-semibold tracking-tight tabular-nums text-ink transition-transform duration-150 group-hover:scale-105">
+              <span className="text-[22px] font-semibold tracking-tight tabular-nums text-ink transition-transform duration-150 group-hover:scale-105">
                 {animatedTotal !== null ? Math.round(animatedTotal) : '--'}
               </span>
-              <span className="text-[10px] text-muted">Pods</span>
+              <span className="text-[12px] text-muted">Pods</span>
             </>
           )}
         </div>
       </button>
 
-      <div className="min-w-0 flex-1 space-y-1 text-[12px]">
-        {legendRows.map((row) => (
-          <button
-            key={row.key}
-            type="button"
-            disabled={!onOpenPodsView}
-            title={onOpenPodsView ? `点击查看「${row.label}」Pod` : undefined}
-            onMouseEnter={() => setHoveredKey(row.key)}
-            onMouseLeave={() => setHoveredKey(null)}
-            onClick={() => onOpenPodsView?.(row.key)}
-            className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left transition-colors disabled:cursor-default ${
-              onOpenPodsView ? 'cursor-pointer' : ''
-            } ${hoveredKey === row.key ? 'bg-chip' : 'hover:bg-chip/60'}`}
-          >
-            <span className="inline-flex items-center gap-1.5 text-ink-2">
-              <span className={`h-2 w-2 rounded-full ${row.dotClass}`} />
-              {row.label}
-            </span>
-            <span className={`tabular-nums ${row.valClass}`}>
-              {available ? row.value : '--'}
-            </span>
-          </button>
-        ))}
+      <div className="min-w-0 flex-1 space-y-1.5 text-[13px]">
+        {legendRows.map((row) => {
+          const sharePct = available && total > 0 ? Math.round((row.value / total) * 100) : null;
+          return (
+            <button
+              key={row.key}
+              type="button"
+              disabled={!onOpenPodsView}
+              title={onOpenPodsView ? `点击查看「${row.label}」Pod` : undefined}
+              onMouseEnter={() => setHoveredKey(row.key)}
+              onMouseLeave={() => setHoveredKey(null)}
+              onClick={() => onOpenPodsView?.(row.key)}
+              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors disabled:cursor-default ${
+                onOpenPodsView ? 'cursor-pointer' : ''
+              } ${hoveredKey === row.key ? 'bg-chip' : 'hover:bg-chip/60'}`}
+            >
+              <span className="inline-flex items-center gap-2 text-ink-2">
+                <span className={`h-2.5 w-2.5 rounded-full ${row.dotClass}`} />
+                <span>{row.label}</span>
+              </span>
+              <span className="inline-flex items-baseline gap-1.5 tabular-nums">
+                <span className={`text-[14px] ${row.valClass}`}>
+                  {available ? row.value : '--'}
+                </span>
+                {sharePct !== null && (
+                  <span className="w-9 text-right text-[12px] text-muted">{sharePct}%</span>
+                )}
+              </span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -505,7 +511,8 @@ export function InteractiveTrendChart({
 
   const W = Math.max(300, chartSize.w);
   const H = embedded ? Math.max(112, chartSize.h) : 148;
-  const padL = 44;
+  const isPercentSeries = seriesA.unit === '%' && seriesB.unit === '%';
+  const padL = isPercentSeries ? 46 : 62;
   const padR = 12;
   const padT = 10;
   const padB = 22;
@@ -523,35 +530,48 @@ export function InteractiveTrendChart({
     const includeB = showB || (!showA && !showB);
     if (includeA) {
       for (const p of seriesA.points) if (p.value > peak) peak = p.value;
+      if (peakOverlayA) {
+        for (const p of peakOverlayA) if (p.value > peak) peak = p.value;
+      }
     }
     if (includeB) {
       for (const p of seriesB.points) if (p.value > peak) peak = p.value;
+      if (peakOverlayB) {
+        for (const p of peakOverlayB) if (p.value > peak) peak = p.value;
+      }
+    }
+    if (isPercentSeries) {
+      if (peak <= 0.1) return 10;
+      const padded = peak * 1.28;
+      if (padded >= 100) return 100;
+      const step = padded <= 20 ? 5 : 10;
+      return Math.min(100, Math.max(10, Math.ceil(padded / step) * step));
     }
     if (peak <= 1) return 2;
-    return Math.ceil(peak * 1.2);
-  }, [fixedMaxY, seriesA.points, seriesB.points, showA, showB]);
+    return Math.ceil(peak * 1.22);
+  }, [fixedMaxY, isPercentSeries, peakOverlayA, peakOverlayB, seriesA.points, seriesB.points, showA, showB]);
 
   const geoA = useMemo(
     () => buildSeriesGeometry(seriesA.points, maxY, padL, padT, plotW, plotH),
-    [seriesA.points, maxY, plotW, plotH],
+    [seriesA.points, maxY, padL, plotW, plotH],
   );
   const geoB = useMemo(
     () => buildSeriesGeometry(seriesB.points, maxY, padL, padT, plotW, plotH),
-    [seriesB.points, maxY, plotW, plotH],
+    [seriesB.points, maxY, padL, plotW, plotH],
   );
   const geoPeakA = useMemo(
     () =>
       peakOverlayA && peakOverlayA.length > 1
         ? buildSeriesGeometry(peakOverlayA, maxY, padL, padT, plotW, plotH)
         : null,
-    [peakOverlayA, maxY, plotW, plotH],
+    [peakOverlayA, maxY, padL, plotW, plotH],
   );
   const geoPeakB = useMemo(
     () =>
       peakOverlayB && peakOverlayB.length > 1
         ? buildSeriesGeometry(peakOverlayB, maxY, padL, padT, plotW, plotH)
         : null,
-    [peakOverlayB, maxY, plotW, plotH],
+    [peakOverlayB, maxY, padL, plotW, plotH],
   );
 
   const rawLatestA = seriesA.points[seriesA.points.length - 1]?.value ?? null;
@@ -732,9 +752,13 @@ export function InteractiveTrendChart({
                     x={padL - 6}
                     y={y + 3.5}
                     textAnchor="end"
-                    className="fill-muted font-mono text-[9.5px]"
+                    className="fill-muted text-[9.5px] tabular-nums"
                   >
-                    {fixedMaxY === 100 ? `${Math.round(val)}%` : val.toFixed(val >= 10 ? 0 : 1)}
+                    {fixedMaxY === 100
+                      ? `${Math.round(val)}%`
+                      : isPercentSeries
+                        ? `${Number.isInteger(val) ? val : val.toFixed(1)}%`
+                        : formatValue(val)}
                   </text>
                 </g>
               );
@@ -980,7 +1004,7 @@ export function PodHotspotBars({
       ) : (
         <div className="space-y-2">
           {items.map((it) => {
-            const pct = Math.min(100, Math.max(4, (it.value / maxVal) * 100));
+            const pct = it.value > 0 ? Math.min(100, Math.max(4, (it.value / maxVal) * 100)) : 0;
             return (
               <div
                 key={`${it.namespace}/${it.pod}`}

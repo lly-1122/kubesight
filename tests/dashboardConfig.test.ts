@@ -37,7 +37,7 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
     assert.ok(capacityIds.has('preset:kagent_resources'));
   });
 
-  it('migrates v1 localStorage configs smoothly to v2 without losing custom views or widgets', () => {
+  it('migrates legacy v1-v5 localStorage configs smoothly to latest schema without losing custom views or widgets', () => {
     const legacyV1 = {
       schemaVersion: 1,
       activeViewId: 'view-custom-duty',
@@ -79,16 +79,27 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
     const migrated = validateAndMigrateDashboardConfig(legacyV1);
     assert.equal(migrated.error, undefined);
     assert.equal(migrated.migrated, true);
-    assert.equal(migrated.config.schemaVersion, 2);
+    assert.equal(migrated.config.schemaVersion, DASHBOARD_SCHEMA_VERSION);
     assert.equal(migrated.config.activeViewId, 'view-custom-duty');
     assert.equal(migrated.config.customWidgets.length, 1);
+
+    const overviewView = migrated.config.views.find((v) => v.id === 'view-overview');
+    assert.equal(overviewView?.layout.length, 9);
+    const gaugeItem = overviewView?.layout.find((it) => it.i === 'builtin:gauges');
+    assert.equal(gaugeItem?.h, 9);
 
     const capView = migrated.config.views.find((v) => v.id === 'view-capacity');
     assert.equal(capView?.name, '性能与容量预警');
     assert.ok(capView?.layout.some((it) => it.i === 'builtin:node_comparison'));
-    // Existing item shifted below the inserted node_comparison row
     const diskItem = capView?.layout.find((it) => it.i === 'preset:root_disk_usage');
-    assert.equal(diskItem?.y, 3);
+    assert.equal(diskItem?.y, 4);
+    assert.equal(diskItem?.h, 3);
+
+    // Custom user view is preserved and rescaled to fine-grid rows
+    const customView = migrated.config.views.find((v) => v.id === 'view-custom-duty');
+    assert.ok(customView);
+    assert.equal(customView?.layout[0]?.i, 'custom:my_q');
+    assert.ok((customView?.layout[0]?.h ?? 0) >= 3);
   });
 
   it('appends new widgets below existing rows and avoids duplicates', () => {
@@ -101,7 +112,7 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
     assert.equal(added.length, layout.length + 1);
     const last = added[added.length - 1];
     assert.equal(last.i, 'preset:kagent_resources');
-    assert.equal(last.y, 10);
+    assert.equal(last.y, 22);
   });
 
   it('round-trips exported JSON with custom views & custom PromQL widgets cleanly', () => {
@@ -115,13 +126,13 @@ describe('dashboardConfig schema, presets & JSON persistence', () => {
       unit: '',
       scope: 'cluster',
       threshold: { warn: 4, crit: 8 },
-      defaultSize: { w: 3, h: 2, minW: 2, minH: 2 },
+      defaultSize: { w: 3, h: 3, minW: 2, minH: 3 },
     });
     base.views.push({
       id: 'view-custom-1',
       name: '值班大屏',
       builtin: false,
-      layout: [{ i: 'custom:load5', x: 0, y: 0, w: 3, h: 2, minW: 2, minH: 2 }],
+      layout: [{ i: 'custom:load5', x: 0, y: 0, w: 3, h: 3, minW: 2, minH: 3 }],
     });
     base.activeViewId = 'view-custom-1';
 

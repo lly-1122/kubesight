@@ -1,22 +1,18 @@
 import {
   Activity,
   AlertTriangle,
-  ArrowRight,
   Bell,
   Bot,
-  Boxes,
   Check,
   CheckCircle2,
   ChevronDown,
-  CopyPlus,
   Download,
   Flame,
-  FlaskConical,
   Gauge,
   Layers,
   LayoutGrid,
   Lock,
-  MessageSquarePlus,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -32,13 +28,14 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ResponsiveGridLayout, useContainerWidth, type Layout } from 'react-grid-layout';
 import {
-  BRAND,
   QUICK_DIAGNOSTICS,
   SYSTEM_NOISE_ALERTS,
   getAgentProfile,
 } from '@/config/brand';
 import {
   BUILTIN_WIDGET_CATALOG,
+  DASHBOARD_GRID_MARGIN_Y,
+  DASHBOARD_GRID_ROW_HEIGHT,
   appendWidgetToLayout,
   buildPresetCapacityLayout,
   buildPresetOverviewLayout,
@@ -183,7 +180,6 @@ export function OverviewPage({
   onOpenSession,
   onGoToApprovals,
   onOpenHeadlamp,
-  onOpenFaultDrill,
 }: OverviewPageProps) {
   const [showSystemNoise, setShowSystemNoise] = useState(false);
   const [feedTab, setFeedTab] = useState<'alerts' | 'history'>('alerts');
@@ -196,6 +192,8 @@ export function OverviewPage({
   const [nodeMenuOpen, setNodeMenuOpen] = useState(false);
   const [nodeSearch, setNodeSearch] = useState('');
   const nodeMenuRef = useRef<HTMLDivElement>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [editingCustomWidget, setEditingCustomWidget] = useState<MetricWidgetDefinition | null>(
     null,
@@ -255,15 +253,28 @@ export function OverviewPage({
   }, [statusNotice]);
 
   useEffect(() => {
-    if (!nodeMenuOpen) return;
+    if (!nodeMenuOpen && !moreMenuOpen) return;
     const onDocClick = (e: MouseEvent) => {
-      if (nodeMenuRef.current && !nodeMenuRef.current.contains(e.target as Node)) {
+      if (nodeMenuOpen && nodeMenuRef.current && !nodeMenuRef.current.contains(e.target as Node)) {
         setNodeMenuOpen(false);
+      }
+      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setNodeMenuOpen(false);
+        setMoreMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onDocClick);
-    return () => window.removeEventListener('mousedown', onDocClick);
-  }, [nodeMenuOpen]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [moreMenuOpen, nodeMenuOpen]);
 
   const updateDashConfig = useCallback(
     (updater: (prev: DashboardStorageV1) => DashboardStorageV1) => {
@@ -661,9 +672,25 @@ export function OverviewPage({
     { value: 360, label: '6h' },
   ];
 
+  const effectiveLgLayout = useMemo(() => {
+    if (editMode) return activeView.layout;
+    const nodeItem = activeView.layout.find((it) => it.i === 'builtin:node_comparison');
+    if (!nodeItem) return activeView.layout;
+    // Dynamically size node comparison height by node count (single node stays compact h=4)
+    const nodeCount = Math.max(1, telemetry.nodes.length);
+    const desiredH = Math.min(10, Math.max(4, 2 + nodeCount * 2));
+    const delta = desiredH - nodeItem.h;
+    if (delta === 0) return activeView.layout;
+    return activeView.layout.map((it) => {
+      if (it.i === nodeItem.i) return { ...it, h: desiredH };
+      if (it.y >= nodeItem.y + nodeItem.h) return { ...it, y: Math.max(0, it.y + delta) };
+      return it;
+    });
+  }, [activeView.layout, editMode, telemetry.nodes.length]);
+
   const compactSmLayout = useMemo(
-    () => buildCompactSmLayout(activeView.layout),
-    [activeView.layout],
+    () => buildCompactSmLayout(effectiveLgLayout),
+    [effectiveLgLayout],
   );
 
   // Register all 8 diagnosable built-in cards for AI Probe drop/pick (builtin:agents explicitly excluded)
@@ -973,6 +1000,17 @@ export function OverviewPage({
         ? `（仅聚焦节点 ${activeNode.nodeName} / ${activeNode.internalIP || '-'}）`
         : '';
 
+      const activeLoad1 =
+        activeNode?.load1 !== null && activeNode?.load1 !== undefined
+          ? activeNode.load1
+          : telemetry.nodeLoad1;
+      const totalPodCount =
+        telemetry.podPhases.Running +
+        telemetry.podPhases.Succeeded +
+        telemetry.podPhases.Pending +
+        telemetry.podPhases.Failed +
+        telemetry.podPhases.Unknown;
+
       return (
         <WidgetErrorBoundary title={title}>
           <DashboardCardFrame
@@ -981,16 +1019,16 @@ export function OverviewPage({
             onRemove={() => handleRemoveWidget(id)}
             {...probeProps}
           >
-            <div className="flex h-full flex-col p-4">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                  <Gauge className="h-3.5 w-3.5 shrink-0 text-muted" />
+            <div className="flex h-full flex-col justify-between px-4 py-3.5">
+              <div className="mb-1 flex shrink-0 items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2 text-[14px] font-semibold text-ink">
+                  <Gauge className="h-4 w-4 shrink-0 text-muted" />
                   <span className="truncate">
                     {activeNode ? `节点水位 · ${activeNode.nodeName}` : '集群资源水位'}
                   </span>
                   {isMultiNodeAll && (
-                    <span className="shrink-0 rounded bg-chip px-1.5 py-px text-[9.5px] font-normal text-muted">
-                      最高节点水位
+                    <span className="shrink-0 rounded bg-chip px-1.5 py-0.5 text-[12px] font-normal text-muted">
+                      最高节点
                     </span>
                   )}
                 </div>
@@ -999,31 +1037,27 @@ export function OverviewPage({
                     type="button"
                     onClick={() => onOpenHeadlamp('/c/main/nodes')}
                     title="查看全部集群节点明细"
-                    className="ks-tap shrink-0 rounded bg-chip px-1.5 py-0.5 text-[10.5px] tabular-nums text-muted hover:bg-chip-hover hover:text-ink"
+                    className="ks-tap shrink-0 rounded-md bg-chip px-2 py-0.5 text-[12px] tabular-nums text-muted hover:bg-chip-hover hover:text-ink"
                   >
                     {nodesKnown
                       ? `${telemetry.nodesReady}/${telemetry.nodesTotal} 节点 →`
                       : '节点列表 →'}
                   </button>
                 ) : (
-                  <span className="font-mono text-[11px] text-muted">
+                  <span className="text-[12px] text-muted">
                     {isLoadingTelemetry ? '同步中...' : 'Prometheus 暂不可达'}
                   </span>
                 )}
               </div>
 
-              <div className="grid min-h-0 flex-1 grid-cols-3 items-center gap-1.5">
+              <div className="grid min-h-0 flex-1 grid-cols-3 items-center gap-2">
                 <RadialGauge
                   label="CPU 使用率"
                   percent={cpuPct}
                   usageText={cpuUsage}
                   sublabel={
                     cpuBottleneck.subtitle ||
-                    (activeNode?.load1 !== null && activeNode?.load1 !== undefined
-                      ? `Load1 ${activeNode.load1.toFixed(2)}`
-                      : telemetry.nodeLoad1 !== null
-                        ? `Load1 ${telemetry.nodeLoad1.toFixed(2)}`
-                        : undefined)
+                    (activeLoad1 !== null ? `Load1 ${activeLoad1.toFixed(2)}` : undefined)
                   }
                   accentVar="var(--ks-chart-1)"
                   onAction={() =>
@@ -1063,6 +1097,24 @@ export function OverviewPage({
                   }
                 />
               </div>
+
+              <div className="mt-1 flex shrink-0 items-center justify-between gap-2 border-t border-line-subtle pt-2 text-[12px] tabular-nums text-muted">
+                <span className="truncate">
+                  Load1{' '}
+                  <strong className="font-semibold text-ink">
+                    {activeLoad1 !== null ? activeLoad1.toFixed(2) : '--'}
+                  </strong>
+                  {activeNode?.internalIP && (
+                    <span className="ml-2 text-muted">{activeNode.internalIP}</span>
+                  )}
+                </span>
+                <span className="shrink-0">
+                  活跃 Pods{' '}
+                  <strong className="font-semibold text-ink">
+                    {telemetry.promAvailable ? totalPodCount : '--'}
+                  </strong>
+                </span>
+              </div>
             </div>
           </DashboardCardFrame>
         </WidgetErrorBoundary>
@@ -1070,6 +1122,22 @@ export function OverviewPage({
     }
 
     if (id === 'builtin:workloads') {
+      const deployAvail =
+        telemetry.deploymentsTotal !== null
+          ? Math.max(0, telemetry.deploymentsTotal - (telemetry.deploymentsUnavailable ?? 0))
+          : null;
+      const allPodsTotal =
+        telemetry.podPhases.Running +
+        telemetry.podPhases.Succeeded +
+        telemetry.podPhases.Pending +
+        telemetry.podPhases.Failed +
+        telemetry.podPhases.Unknown;
+      const abnormalPods = telemetry.podsAbnormal ?? 0;
+      const healthRate =
+        allPodsTotal > 0
+          ? Math.max(0, Math.round(((allPodsTotal - abnormalPods) / allPodsTotal) * 100))
+          : null;
+
       return (
         <WidgetErrorBoundary title={title}>
           <DashboardCardFrame
@@ -1078,17 +1146,17 @@ export function OverviewPage({
             onRemove={() => handleRemoveWidget(id)}
             {...probeProps}
           >
-            <div className="flex h-full flex-col justify-between p-4">
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                  <Activity className="h-3.5 w-3.5 text-muted" />
+            <div className="flex h-full flex-col justify-between px-4 py-3.5">
+              <div className="mb-1 flex shrink-0 items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[14px] font-semibold text-ink">
+                  <Activity className="h-4 w-4 text-muted" />
                   <span>工作负载健康分布</span>
                 </div>
                 {telemetry.namespacesCount !== null && (
                   <button
                     type="button"
                     onClick={() => onOpenHeadlamp('/c/main/namespaces')}
-                    className="ks-tap rounded bg-chip px-1.5 py-0.5 text-[10.5px] tabular-nums text-muted hover:bg-chip-hover hover:text-ink"
+                    className="ks-tap rounded-md bg-chip px-2 py-0.5 text-[12px] tabular-nums text-muted hover:bg-chip-hover hover:text-ink"
                   >
                     {telemetry.namespacesCount} 命名空间 →
                   </button>
@@ -1109,31 +1177,28 @@ export function OverviewPage({
                 />
               </div>
 
-              <div className="mt-2 flex items-center justify-between border-t border-line-subtle pt-2 text-[11px] tabular-nums">
+              <div className="mt-1 flex shrink-0 items-center justify-between gap-2 border-t border-line-subtle pt-2 text-[12px] tabular-nums">
                 <button
                   type="button"
                   onClick={() => onOpenHeadlamp('/c/main/deployments')}
                   className="ks-tap text-muted transition-colors hover:text-ink"
                 >
-                  Deployments:{' '}
-                  <strong className="font-mono font-semibold text-ink">
-                    {telemetry.deploymentsTotal !== null
-                      ? `${Math.max(
-                          0,
-                          telemetry.deploymentsTotal - (telemetry.deploymentsUnavailable ?? 0),
-                        )}/${telemetry.deploymentsTotal}`
+                  Deployments{' '}
+                  <strong className="font-semibold text-ink">
+                    {deployAvail !== null && telemetry.deploymentsTotal !== null
+                      ? `${deployAvail}/${telemetry.deploymentsTotal}`
                       : '--'}
                   </strong>{' '}
                   可用
                 </button>
                 <span
                   className={
-                    telemetry.restarts1h && telemetry.restarts1h > 0
-                      ? 'font-medium text-warn-ink'
-                      : 'text-muted'
+                    abnormalPods > 0
+                      ? 'font-medium text-err-ink'
+                      : 'font-medium text-ok-ink'
                   }
                 >
-                  近 1h 重启: {telemetry.restarts1h ?? '--'}
+                  {healthRate !== null ? `健康率 ${healthRate}%` : '--'}
                 </span>
               </div>
             </div>
@@ -1143,6 +1208,7 @@ export function OverviewPage({
     }
 
     if (id === 'builtin:namespaces') {
+      const totalNsPods = telemetry.namespacePods.reduce((acc, item) => acc + item.count, 0);
       return (
         <WidgetErrorBoundary title={title}>
           <DashboardCardFrame
@@ -1151,24 +1217,26 @@ export function OverviewPage({
             onRemove={() => handleRemoveWidget(id)}
             {...probeProps}
           >
-            <div className="flex h-full flex-col justify-between p-4">
+            <div className="flex h-full flex-col justify-between px-4 py-3.5">
               <div className="min-h-0 flex-1 overflow-hidden">
-                <div className="mb-2 flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                    <Layers className="h-3.5 w-3.5 text-muted" />
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[14px] font-semibold text-ink">
+                    <Layers className="h-4 w-4 text-muted" />
                     <span>命名空间负载分布</span>
                   </div>
-                  <span className="text-[10px] text-muted">点击查看</span>
+                  <span className="text-[12px] tabular-nums text-muted">Top 5</span>
                 </div>
 
                 {telemetry.namespacePods.length === 0 ? (
-                  <div className="py-5 text-center text-[12px] text-muted">
+                  <div className="py-6 text-center text-[12px] text-muted">
                     {isLoadingTelemetry ? '加载分布中...' : '暂无命名空间数据'}
                   </div>
                 ) : (
-                  <div className="space-y-0.5">
-                    {telemetry.namespacePods.slice(0, 3).map((ns) => {
+                  <div className="space-y-1.5">
+                    {telemetry.namespacePods.slice(0, 5).map((ns) => {
                       const w = Math.max(6, (ns.count / maxNsCount) * 100);
+                      const share =
+                        totalNsPods > 0 ? Math.round((ns.count / totalNsPods) * 100) : 0;
                       return (
                         <button
                           key={ns.namespace}
@@ -1178,21 +1246,21 @@ export function OverviewPage({
                               `/c/main/pods?namespaces=${encodeURIComponent(ns.namespace)}`,
                             )
                           }
-                          title={`查看 ${ns.namespace} 命名空间 Pod`}
-                          className="ks-tap group block w-full space-y-0.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-chip"
+                          title={`查看 ${ns.namespace} 命名空间 Pod（${ns.count} 个，占 ${share}%）`}
+                          className="ks-tap group block w-full rounded-lg px-2 py-1 text-left transition-colors hover:bg-chip"
                         >
-                          <div className="flex items-center justify-between text-[11.5px]">
-                            <span className="truncate font-mono text-ink-2 transition-colors group-hover:text-ink">
+                          <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                            <span className="truncate font-medium text-ink-2 transition-colors group-hover:text-ink">
                               {ns.namespace}
                             </span>
-                            <span className="flex items-center gap-1 font-mono font-semibold tabular-nums text-ink">
-                              <span className="hidden text-[10px] font-normal text-chart-1 group-hover:inline">
-                                进入 →
+                            <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
+                              <span className="font-semibold text-ink">{ns.count}</span>
+                              <span className="w-8 text-right text-[12px] text-muted">
+                                {share}%
                               </span>
-                              {ns.count}
                             </span>
                           </div>
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--ks-track)]">
+                          <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--ks-track)]">
                             <div
                               className="h-full rounded-full bg-chart-1/85 group-hover:bg-chart-1"
                               style={{
@@ -1208,38 +1276,20 @@ export function OverviewPage({
                 )}
               </div>
 
-              <div className="mt-2 grid shrink-0 grid-cols-2 gap-2 border-t border-line-subtle pt-2 text-[11px]">
-                <div className="rounded-lg bg-well px-2.5 py-1.5 transition-colors hover:bg-chip">
-                  <div className="text-muted">业务告警</div>
-                  <div
-                    className={`mt-0.5 text-[13.5px] font-semibold tabular-nums ${
-                      businessFiringCount > 0 ? 'text-err-ink' : 'text-ok-ink'
-                    }`}
-                  >
-                    {telemetry.promAvailable
-                      ? businessFiringCount > 0
-                        ? `${businessFiringCount} 触发`
-                        : '0 正常'
-                      : '--'}
-                  </div>
-                </div>
-
+              <div className="mt-1 flex shrink-0 items-center justify-between gap-2 border-t border-line-subtle pt-2 text-[12px] tabular-nums">
+                <span className="text-muted">
+                  共{' '}
+                  <strong className="font-semibold text-ink">
+                    {telemetry.namespacesCount ?? telemetry.namespacePods.length}
+                  </strong>{' '}
+                  个命名空间
+                </span>
                 <button
                   type="button"
-                  onClick={onGoToApprovals}
-                  className="ks-tap rounded-lg bg-well px-2.5 py-1.5 text-left transition-colors hover:bg-chip-hover"
+                  onClick={() => onOpenHeadlamp('/c/main/namespaces')}
+                  className="ks-tap text-muted transition-colors hover:text-ink"
                 >
-                  <div className="flex items-center justify-between text-muted">
-                    <span>待办审批</span>
-                    <ArrowRight className="h-3 w-3" />
-                  </div>
-                  <div
-                    className={`mt-0.5 text-[13.5px] font-semibold tabular-nums ${
-                      pendingCount > 0 ? 'text-warn-ink' : 'text-ink'
-                    }`}
-                  >
-                    {pendingCount > 0 ? `${pendingCount} 待处理` : '0 已清零'}
-                  </div>
+                  查看全部 →
                 </button>
               </div>
             </div>
@@ -1267,7 +1317,6 @@ export function OverviewPage({
               embedded
               title={`CPU 与内存趋势 (${formatWindowLabel(timeWindow)})`}
               subtitle={trendSub}
-              fixedMaxY={100}
               refreshing={refreshing}
               formatValue={(v) => `${v.toFixed(1)}%`}
               peakOverlayA={nodeFilter === 'ALL' ? rangeSeries.cpuPeakSeries : undefined}
@@ -1384,9 +1433,9 @@ export function OverviewPage({
             onRemove={() => handleRemoveWidget(id)}
             {...probeProps}
           >
-            <div className="flex h-full flex-col overflow-hidden p-4">
+            <div className="flex h-full flex-col overflow-hidden px-4 py-3.5">
               <div className="mb-2.5 flex shrink-0 flex-wrap items-center justify-between gap-2">
-                <div className="inline-flex items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]">
+                <div className="inline-flex items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[12.5px]">
                   <button
                     type="button"
                     onClick={() => setFeedTab('alerts')}
@@ -1396,10 +1445,10 @@ export function OverviewPage({
                         : 'text-muted hover:text-ink'
                     }`}
                   >
-                    <Bell className="h-3 w-3" />
+                    <Bell className="h-3.5 w-3.5" />
                     <span>实时告警</span>
                     {businessFiringCount > 0 && (
-                      <span className="rounded-full bg-err-soft px-1.5 text-[10px] font-semibold text-err-ink">
+                      <span className="rounded-full bg-err-soft px-1.5 text-[12px] font-semibold tabular-nums text-err-ink">
                         {businessFiringCount}
                       </span>
                     )}
@@ -1413,7 +1462,7 @@ export function OverviewPage({
                         : 'text-muted hover:text-ink'
                     }`}
                   >
-                    <Activity className="h-3 w-3" />
+                    <Activity className="h-3.5 w-3.5" />
                     <span>排障记录</span>
                   </button>
                 </div>
@@ -1424,7 +1473,7 @@ export function OverviewPage({
                   <button
                     type="button"
                     onClick={() => setShowSystemNoise((v) => !v)}
-                    className="ks-tap rounded border border-line-subtle bg-well px-2 py-0.5 text-[11px] font-medium text-muted hover:text-ink"
+                    className="ks-tap rounded-md border border-line-subtle bg-well px-2.5 py-1 text-[12px] font-medium tabular-nums text-muted hover:border-line-strong hover:text-ink"
                   >
                     {showSystemNoise ? '隐藏噪音' : `系统噪音 (${hiddenNoiseCount})`}
                   </button>
@@ -1434,7 +1483,7 @@ export function OverviewPage({
               <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
                 {feedTab === 'alerts' ? (
                   !telemetry.promAvailable ? (
-                    <div className="flex items-center gap-2 rounded-lg border border-line-subtle bg-well px-3 py-3.5 text-[12px] text-muted">
+                    <div className="flex items-center gap-2.5 rounded-lg border border-line-subtle bg-well px-3.5 py-4 text-[13px] text-muted">
                       <AlertTriangle className="h-4 w-4 shrink-0 text-warn" />
                       <span>
                         {isLoadingTelemetry
@@ -1443,7 +1492,7 @@ export function OverviewPage({
                       </span>
                     </div>
                   ) : visiblePromAlerts.length === 0 ? (
-                    <div className="flex items-center gap-2 rounded-lg border border-line-subtle bg-well px-3 py-3.5 text-[12px] text-ink-2">
+                    <div className="flex items-center gap-2.5 rounded-lg border border-line-subtle bg-well px-3.5 py-4 text-[13px] text-ink-2">
                       <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" />
                       <span>
                         当前无异常业务告警触发
@@ -1464,12 +1513,12 @@ export function OverviewPage({
                         return (
                           <div
                             key={`${name}-${alert.labels?.pod || idx}`}
-                            className="flex items-start justify-between gap-2.5 rounded-lg border border-line-subtle bg-well/60 p-2.5 transition-colors hover:border-line"
+                            className="flex items-center justify-between gap-3 rounded-lg border border-line-subtle bg-well/60 px-3 py-2.5 transition-colors hover:border-line"
                           >
                             <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <span
-                                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase ${
+                                  className={`rounded px-1.5 py-0.5 text-[12px] font-medium uppercase leading-none ${
                                     isNoise
                                       ? 'bg-chip text-muted'
                                       : isCrit
@@ -1479,11 +1528,11 @@ export function OverviewPage({
                                 >
                                   {isNoise ? '探针' : severity}
                                 </span>
-                                <span className="truncate font-mono text-[12px] font-medium text-ink">
+                                <span className="truncate text-[13px] font-semibold text-ink">
                                   {name}
                                 </span>
                               </div>
-                              <p className="mt-1 line-clamp-1 text-[11.5px] text-muted">
+                              <p className="mt-1 line-clamp-1 text-[12px] text-muted">
                                 {alert.annotations?.summary ||
                                   alert.annotations?.description ||
                                   '触发告警规则'}
@@ -1493,7 +1542,7 @@ export function OverviewPage({
                             <button
                               type="button"
                               onClick={() => handleDiagnosePromAlert(alert)}
-                              className="ks-tap shrink-0 rounded-md border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink hover:border-line-strong"
+                              className="ks-tap shrink-0 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:border-line-strong"
                             >
                               AI 诊断
                             </button>
@@ -1507,26 +1556,26 @@ export function OverviewPage({
                     {mergedAlertHistory.map((item) => (
                       <div
                         key={item.key}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-well/60 p-2.5 transition-colors hover:border-line"
+                        className="flex items-center justify-between gap-2.5 rounded-lg border border-line-subtle bg-well/60 px-3 py-2.5 transition-colors hover:border-line"
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-mono text-[12px] font-medium text-ink">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-[13px] font-semibold text-ink">
                               {item.title}
                             </span>
                             {item.isPending && (
-                              <span className="rounded bg-warn-soft px-1.5 py-px text-[10px] text-warn-ink">
+                              <span className="rounded bg-warn-soft px-1.5 py-px text-[12px] text-warn-ink">
                                 待审批
                               </span>
                             )}
                           </div>
-                          <p className="mt-0.5 truncate text-[11px] text-muted">{item.subtitle}</p>
+                          <p className="mt-0.5 truncate text-[12px] text-muted">{item.subtitle}</p>
                         </div>
                         {item.linkedSession && (
                           <button
                             type="button"
                             onClick={() => onOpenSession(item.linkedSession!)}
-                            className="ks-tap shrink-0 rounded-md border border-line bg-surface px-2 py-1 text-[11px] text-ink hover:border-line-strong"
+                            className="ks-tap shrink-0 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:border-line-strong"
                           >
                             {item.isPending ? '去审批' : '查看'}
                           </button>
@@ -1535,7 +1584,7 @@ export function OverviewPage({
                     ))}
                   </div>
                 ) : (
-                  <div className="rounded-lg border border-line-subtle bg-well px-3 py-3.5 text-[12px] text-muted">
+                  <div className="rounded-lg border border-line-subtle bg-well px-3.5 py-4 text-[13px] text-muted">
                     暂无自动派发记录。
                   </div>
                 )}
@@ -1554,17 +1603,20 @@ export function OverviewPage({
           editMode={editMode}
           onRemove={() => handleRemoveWidget(id)}
         >
-          <div className="flex h-full flex-col justify-between overflow-y-auto p-4">
+          <div className="flex h-full flex-col justify-between overflow-y-auto px-4 py-3.5">
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Bot className="h-3.5 w-3.5 text-muted" />
-                  <h2 className="text-[13px] font-semibold text-ink">智能体与一键巡检</h2>
+                <div className="flex items-center gap-2">
+                  <Bot className="h-4 w-4 text-muted" />
+                  <h2 className="text-[14px] font-semibold text-ink">智能体与一键巡检</h2>
                 </div>
-                <span className="text-[11px] text-muted">{agents.length} 在线</span>
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-ok-soft px-2 py-0.5 text-[12px] font-medium tabular-nums text-ok-ink">
+                  <span className="h-1.5 w-1.5 rounded-full bg-ok" />
+                  {agents.length} 在线
+                </span>
               </div>
 
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 {agents.map((ag) => {
                   const { name } = extractAgentRef(ag);
                   const prof = getAgentProfile(name);
@@ -1573,37 +1625,48 @@ export function OverviewPage({
                       key={ag.id}
                       type="button"
                       onClick={() => onOpenAgentChat(ag)}
-                      className="ks-card-interactive flex flex-col justify-between rounded-lg p-2.5 text-left"
+                      title={prof.shortDesc}
+                      className="ks-card-interactive flex flex-col justify-between rounded-lg p-3 text-left"
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="rounded bg-chip px-1.5 py-0.5 text-[10px] font-medium text-ink-2">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="rounded bg-chip px-1.5 py-0.5 text-[12px] font-medium text-ink-2">
                           {prof.roleTag}
                         </span>
                         <span
-                          className={`h-1.5 w-1.5 rounded-full ${
+                          className={`h-2 w-2 rounded-full ${
                             ag.deploymentReady ? 'bg-ok' : 'bg-warn'
                           }`}
                         />
                       </div>
-                      <div className="mt-1.5 truncate text-[12.5px] font-semibold text-ink">
+                      <div className="mt-2 truncate text-[13.5px] font-semibold text-ink">
                         {prof.displayName}
                       </div>
+                      <p className="mt-1 line-clamp-2 text-[12px] leading-snug text-muted">
+                        {prof.shortDesc}
+                      </p>
                     </button>
                   );
                 })}
               </div>
+            </div>
 
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
+            <div className="mt-3 border-t border-line-subtle pt-3">
+              <div className="mb-2 flex items-center justify-between text-[12px] text-muted">
+                <span>快捷巡检指令</span>
+                <span>点击直达排障</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
                 {QUICK_DIAGNOSTICS.map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
+                    title={preset.subtitle}
                     onClick={() =>
                       onQuickDiagnose(preset.agentName, preset.prompt, preset.title)
                     }
-                    className="ks-tap inline-flex items-center gap-1 rounded-md border border-line-subtle bg-well px-2.5 py-1 text-[11.5px] font-medium text-ink-2 hover:border-line-strong hover:bg-surface hover:text-ink"
+                    className="ks-tap inline-flex items-center gap-1.5 rounded-lg border border-line-subtle bg-well px-2.5 py-1 text-[12.5px] font-medium text-ink-2 hover:border-line-strong hover:bg-surface hover:text-ink"
                   >
-                    <Zap className="h-3 w-3 text-warn" />
+                    <Zap className="h-3.5 w-3.5 shrink-0 text-warn" />
                     <span>{preset.title}</span>
                   </button>
                 ))}
@@ -1617,148 +1680,21 @@ export function OverviewPage({
 
   return (
     <div className="flex-1">
-      <div className="mx-auto w-full max-w-[1480px] space-y-3.5 px-3.5 py-4 sm:px-5 sm:py-5">
-        {/* Top Cluster Status & Global Action Bar */}
-        <div className="relative flex flex-wrap items-center justify-between gap-3 overflow-hidden rounded-xl border border-line-subtle bg-surface px-3.5 py-2.5 shadow-2xs">
+      <div className="w-full space-y-3.5 px-4 py-4 sm:px-5 xl:px-6">
+        {/* Unified Single-Row Top Control Bar (Full-Width) */}
+        <div className="relative flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-line-subtle bg-surface px-3.5 py-2 shadow-2xs">
           {refreshing && (
-            <div className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden bg-transparent">
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden rounded-t-xl bg-transparent">
               <div className="ks-refresh-bar h-full w-1/3 bg-gradient-to-r from-transparent via-chart-1 to-transparent" />
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2.5 text-[12px]">
-            <span className="inline-flex items-center gap-2 font-semibold text-ink">
-              <span className="relative flex h-2 w-2">
-                {telemetry.promAvailable && nodesHealthy && (
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60" />
-                )}
-                <span
-                  className={`relative inline-flex h-2 w-2 rounded-full ${
-                    !telemetry.promAvailable
-                      ? 'bg-warn'
-                      : nodesHealthy
-                        ? 'bg-ok'
-                        : 'bg-err'
-                  }`}
-                />
-              </span>
-              <span>集群实时监控</span>
-            </span>
-
-            <span className="h-3.5 w-px bg-line-subtle" />
-
-            <button
-              type="button"
-              onClick={() => onOpenHeadlamp('/c/main/nodes')}
-              title="查看节点详情"
-              className="ks-tap rounded-md px-1.5 py-0.5 font-mono text-[11.5px] text-ink-2 transition-colors hover:bg-chip hover:text-ink"
-            >
-              节点{' '}
-              <strong className="font-semibold text-ink">
-                {nodesKnown ? `${telemetry.nodesReady}/${telemetry.nodesTotal}` : '--'}
-              </strong>{' '}
-              Ready
-            </button>
-
-            {telemetry.nodeLoad1 !== null && (
-              <span className="hidden rounded bg-chip px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-ink-2 sm:inline">
-                Load1 {telemetry.nodeLoad1.toFixed(2)}
-              </span>
-            )}
-
-            <button
-              type="button"
-              onClick={onRefresh}
-              disabled={refreshing}
-              title="点击立即刷新 Prometheus 实时遥测与所有自定义卡片"
-              className="ks-tap inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-well/80 px-2 py-0.5 text-[11px] tabular-nums text-muted transition-colors hover:border-line-strong hover:bg-surface hover:text-ink disabled:opacity-60"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${refreshing ? 'animate-spin text-chart-1' : ''}`}
-              />
-              <span>
-                {refreshing ? '正在同步遥测...' : formatSyncAge(telemetry.fetchedAt, nowTick)}
-              </span>
-            </button>
-          </div>
-
+          {/* Left: View Switcher + Prominent "+ 新建" + Inline Cluster Status */}
           <div className="flex flex-wrap items-center gap-2">
-            {/* Time Window Selector */}
-            <div
-              role="group"
-              aria-label="趋势时间范围"
-              className="inline-flex items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[11.5px]"
-            >
-              {timeOptions.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onChangeTimeWindow(opt.value)}
-                  className={`ks-tap rounded-md px-2.5 py-1 font-mono font-medium ${
-                    timeWindow === opt.value
-                      ? 'bg-surface text-ink shadow-2xs'
-                      : 'text-muted hover:text-ink'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={onOpenFaultDrill}
-              title="注入安全演练故障，验证 AI 自动排查与人工审批回滚全流程"
-              className="ks-tap hidden items-center gap-1.5 rounded-lg border border-warn-line bg-warn-soft/75 px-2.5 py-1.5 text-[12px] font-medium text-warn-ink hover:bg-warn-soft md:inline-flex"
-            >
-              <FlaskConical className="h-3.5 w-3.5" />
-              <span>故障演练</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onOpenHeadlamp('/c/main/workloads')}
-              className="ks-tap hidden items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-2 hover:border-line-strong hover:text-ink sm:inline-flex"
-            >
-              <Boxes className="h-3.5 w-3.5 text-chart-1" />
-              <span>资源控制台</span>
-            </button>
-
-            {pendingCount > 0 && (
-              <button
-                type="button"
-                onClick={onGoToApprovals}
-                className="ks-tap inline-flex items-center gap-1.5 rounded-lg border border-warn-line bg-warn-soft px-2.5 py-1.5 text-[12px] font-medium text-warn-ink"
-              >
-                <ShieldAlert className="h-3.5 w-3.5" />
-                <span className="tabular-nums">{pendingCount} 待审批</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                const target =
-                  agents.find((a) => extractAgentRef(a).name === BRAND.defaultAgentName) ||
-                  agents[0];
-                if (target) onOpenAgentChat(target);
-              }}
-              className="ks-tap inline-flex items-center gap-1.5 rounded-lg bg-cta px-3 py-1.5 text-[12px] font-semibold text-cta-fg hover:bg-cta-hover"
-            >
-              <MessageSquarePlus className="h-3.5 w-3.5" />
-              <span>排障对话</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Custom Dashboard View Switcher, Namespace Filter & Edit Mode Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-line-subtle bg-surface/85 px-3 py-2">
-          {/* Left: View Switcher + Save-As / New Custom View */}
-          <div className="flex flex-wrap items-center gap-1.5">
             <div
               role="tablist"
               aria-label="仪表盘视图切换"
-              className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-line-subtle bg-well p-0.5 text-[12px]"
+              className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-line-subtle bg-well p-0.5 text-[13px]"
             >
               {dashConfig.views.map((view) => {
                 const active = view.id === activeView.id;
@@ -1769,13 +1705,13 @@ export function OverviewPage({
                     role="tab"
                     aria-selected={active}
                     onClick={() => handleSelectView(view.id)}
-                    className={`ks-tap inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    className={`ks-tap inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors ${
                       active
                         ? 'bg-surface text-ink shadow-2xs'
                         : 'text-muted hover:text-ink'
                     }`}
                   >
-                    <LayoutGrid className={`h-3 w-3 ${active ? 'text-chart-1' : 'text-muted'}`} />
+                    <LayoutGrid className={`h-3.5 w-3.5 ${active ? 'text-chart-1' : 'text-muted'}`} />
                     <span>{view.name}</span>
                   </button>
                 );
@@ -1789,27 +1725,80 @@ export function OverviewPage({
                 setSaveAsName(`${activeView.name} (副本)`);
                 setSaveAsOpen(true);
               }}
-              title="基于当前视图另存为或新建自定义视图"
-              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2 text-[11.5px] font-medium text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
+              title="基于当前视图另存为或新建自定义仪表盘"
+              className="ks-tap inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-well px-2.5 text-[12.5px] font-medium text-ink hover:border-line-strong hover:bg-surface"
             >
-              <CopyPlus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">另存 / 新建</span>
+              <Plus className="h-3.5 w-3.5 text-chart-1" />
+              <span>新建</span>
             </button>
 
-            {!activeView.builtin && (
+            <span className="hidden h-4 w-px bg-line-subtle lg:inline-block" />
+
+            {/* Inline Cluster Health Telemetry */}
+            <div className="hidden items-center gap-2 text-[12px] lg:flex">
+              <span className="relative flex h-2 w-2 shrink-0" title={nodesHealthy ? '集群节点就绪' : '节点状态待关注'}>
+                {telemetry.promAvailable && nodesHealthy && (
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60" />
+                )}
+                <span
+                  className={`relative inline-flex h-2 w-2 rounded-full ${
+                    !telemetry.promAvailable
+                      ? 'bg-warn'
+                      : nodesHealthy
+                        ? 'bg-ok'
+                        : 'bg-err'
+                  }`}
+                />
+              </span>
+
               <button
                 type="button"
-                onClick={handleDeleteActiveView}
-                title={`删除自定义视图「${activeView.name}」`}
-                className="ks-tap inline-flex h-7 w-7 items-center justify-center rounded-lg border border-line-subtle bg-well text-muted hover:border-err-line hover:bg-err-soft hover:text-err-ink"
+                onClick={() => onOpenHeadlamp('/c/main/nodes')}
+                title="查看集群节点详情"
+                className="ks-tap rounded-md px-1.5 py-0.5 tabular-nums text-ink-2 transition-colors hover:bg-chip hover:text-ink"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <strong className="font-semibold text-ink">
+                  {nodesKnown ? `${telemetry.nodesReady}/${telemetry.nodesTotal}` : '--'}
+                </strong>{' '}
+                Ready
               </button>
-            )}
+
+              {telemetry.nodeLoad1 !== null && (
+                <span className="hidden rounded bg-chip px-1.5 py-0.5 tabular-nums text-ink-2 xl:inline">
+                  Load {telemetry.nodeLoad1.toFixed(2)}
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={refreshing}
+                title="点击立即刷新 Prometheus 实时遥测与所有指标卡"
+                className="ks-tap inline-flex items-center gap-1.5 rounded-md border border-line-subtle bg-well/80 px-2 py-0.5 tabular-nums text-muted transition-colors hover:border-line-strong hover:bg-surface hover:text-ink disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${refreshing ? 'animate-spin text-chart-1' : ''}`}
+                />
+                <span>
+                  {refreshing ? '同步中...' : formatSyncAge(telemetry.fetchedAt, nowTick)}
+                </span>
+              </button>
+            </div>
           </div>
 
-          {/* Right: Node Filter + Namespace Filter + Import/Export + Edit Mode Toggle */}
+          {/* Right: Node Filter + Namespace Filter + Time Window + Edit Controls + Overflow Menu */}
           <div className="flex flex-wrap items-center gap-2">
+            {pendingCount > 0 && (
+              <button
+                type="button"
+                onClick={onGoToApprovals}
+                className="ks-tap inline-flex h-8 items-center gap-1.5 rounded-lg border border-warn-line bg-warn-soft px-2.5 text-[12px] font-medium text-warn-ink"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                <span className="tabular-nums">{pendingCount} 待审批</span>
+              </button>
+            )}
+
             {/* Global Searchable Node Filter */}
             <div ref={nodeMenuRef} className="relative">
               <button
@@ -1820,19 +1809,19 @@ export function OverviewPage({
                   setNodeMenuOpen((v) => !v);
                   setNodeSearch('');
                 }}
-                className={`ks-tap inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 font-mono text-[11.5px] transition-colors ${
+                className={`ks-tap inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors ${
                   nodeFilter !== 'ALL'
                     ? 'border-chart-1/60 bg-info-soft text-info-ink'
                     : 'border-line bg-well text-ink hover:border-line-strong hover:bg-surface'
                 }`}
               >
-                <Server className="h-3 w-3 shrink-0 opacity-80" />
-                <span className="max-w-[140px] truncate">
+                <Server className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                <span className="max-w-[140px] truncate tabular-nums">
                   {nodeFilter === 'ALL'
                     ? `全部节点 (${telemetry.nodesTotal ?? telemetry.nodes.length})`
                     : nodeFilter}
                 </span>
-                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
               </button>
 
               {nodeMenuOpen && (
@@ -1840,13 +1829,13 @@ export function OverviewPage({
                   {sortedNodes.length > 5 && (
                     <div className="border-b border-line-subtle p-2">
                       <div className="relative">
-                        <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted" />
+                        <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                         <input
                           type="text"
                           value={nodeSearch}
                           onChange={(e) => setNodeSearch(e.target.value)}
                           placeholder="搜索节点名或 IP…"
-                          className="h-7 w-full rounded-md border border-line bg-well pl-7 pr-2 font-mono text-[11px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none"
+                          className="h-7 w-full rounded-md border border-line bg-well pl-7 pr-2 text-[12px] text-ink placeholder:text-muted focus:border-line-strong focus:outline-none"
                         />
                       </div>
                     </div>
@@ -1859,14 +1848,14 @@ export function OverviewPage({
                         onChangeNodeFilter('ALL');
                         setNodeMenuOpen(false);
                       }}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
                         nodeFilter === 'ALL'
                           ? 'bg-chip-active font-semibold text-ink'
                           : 'text-ink-2 hover:bg-chip'
                       }`}
                     >
                       <span>全部节点（集群视角）</span>
-                      <span className="font-mono text-[10.5px] text-muted">
+                      <span className="tabular-nums text-muted">
                         {telemetry.nodesTotal ?? sortedNodes.length}
                       </span>
                     </button>
@@ -1902,9 +1891,9 @@ export function OverviewPage({
                                   !n.ready || n.pressures.length > 0 ? 'bg-err' : 'bg-ok'
                                 }`}
                               />
-                              <span className="truncate font-mono text-[11.5px]">{n.nodeName}</span>
+                              <span className="truncate text-[12px]">{n.nodeName}</span>
                             </div>
-                            <span className="shrink-0 font-mono text-[10px] text-muted">
+                            <span className="shrink-0 text-[12px] tabular-nums text-muted">
                               {n.internalIP || '-'}
                             </span>
                           </button>
@@ -1919,7 +1908,7 @@ export function OverviewPage({
               aria-label="仪表盘命名空间筛选"
               value={namespaceFilter}
               onChange={(e) => setNamespaceFilter(e.target.value)}
-              className="h-7 rounded-lg border border-line bg-well px-2 font-mono text-[11.5px] text-ink focus:border-line-strong focus:bg-surface focus:outline-none"
+              className="h-8 rounded-lg border border-line bg-well px-2.5 text-[12px] text-ink focus:border-line-strong focus:bg-surface focus:outline-none"
             >
               <option value="ALL">全部命名空间</option>
               {availableNamespaces.map((ns) => (
@@ -1929,6 +1918,28 @@ export function OverviewPage({
               ))}
             </select>
 
+            {/* Time Window Selector */}
+            <div
+              role="group"
+              aria-label="趋势时间范围"
+              className="inline-flex h-8 items-center rounded-lg border border-line-subtle bg-well p-0.5 text-[12px] tabular-nums"
+            >
+              {timeOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onChangeTimeWindow(opt.value)}
+                  className={`ks-tap rounded-md px-2.5 py-1 font-medium ${
+                    timeWindow === opt.value
+                      ? 'bg-surface text-ink shadow-2xs'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
             <input
               ref={importFileRef}
               type="file"
@@ -1936,26 +1947,6 @@ export function OverviewPage({
               className="hidden"
               onChange={handleImportJsonFile}
             />
-
-            <button
-              type="button"
-              onClick={handleExportJson}
-              title="导出当前仪表盘视图与自定义卡片配置 (JSON)"
-              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2 text-[11.5px] text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">导出</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => importFileRef.current?.click()}
-              title="导入仪表盘配置 JSON"
-              className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2 text-[11.5px] text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">导入</span>
-            </button>
 
             {editMode && (
               <>
@@ -1965,7 +1956,7 @@ export function OverviewPage({
                     setEditingCustomWidget(null);
                     setLibraryOpen(true);
                   }}
-                  className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-info-line bg-info-soft px-2.5 text-[11.5px] font-medium text-info-ink hover:opacity-90"
+                  className="ks-tap inline-flex h-8 items-center gap-1 rounded-lg border border-info-line bg-info-soft px-2.5 text-[12px] font-medium text-info-ink hover:opacity-90"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>添加卡片</span>
@@ -1973,37 +1964,112 @@ export function OverviewPage({
 
                 <button
                   type="button"
-                  onClick={handleResetActiveView}
-                  title="恢复当前视图的默认卡片与布局"
-                  className="ks-tap inline-flex h-7 items-center gap-1 rounded-lg border border-line-subtle bg-well px-2 text-[11.5px] text-muted hover:border-line-strong hover:bg-surface hover:text-ink"
+                  onClick={() => enterEditMode(false)}
+                  className="ks-tap inline-flex h-8 items-center gap-1.5 rounded-lg border border-ok-line bg-ok-soft px-2.5 text-[12px] font-medium text-ok-ink hover:opacity-90"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span className="hidden lg:inline">恢复默认</span>
+                  <Check className="h-3.5 w-3.5" />
+                  <span>完成编辑</span>
                 </button>
               </>
             )}
 
-            <button
-              type="button"
-              onClick={() => enterEditMode(!editMode)}
-              className={`ks-tap inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors ${
-                editMode
-                  ? 'border-ok-line bg-ok-soft text-ok-ink'
-                  : 'border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink'
-              }`}
-            >
-              {editMode ? (
-                <>
-                  <Check className="h-3.5 w-3.5" />
-                  <span>完成编辑</span>
-                </>
-              ) : (
-                <>
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>自定义布局</span>
-                </>
+            {/* Overflow "⋯" Menu for Low-Frequency Dashboard Actions */}
+            <div ref={moreMenuRef} className="relative">
+              <button
+                type="button"
+                aria-label="仪表盘更多操作"
+                aria-expanded={moreMenuOpen}
+                onClick={() => setMoreMenuOpen((v) => !v)}
+                title="自定义布局、导出/导入与恢复默认"
+                className={`ks-tap inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+                  moreMenuOpen
+                    ? 'border-line-strong bg-surface text-ink'
+                    : 'border-line-subtle bg-well text-muted hover:border-line-strong hover:bg-surface hover:text-ink'
+                }`}
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
+
+              {moreMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="仪表盘更多操作菜单"
+                  className="ks-modal-panel absolute right-0 top-9 z-40 w-[196px] overflow-hidden rounded-xl border border-line bg-elevated p-1 text-[12.5px] shadow-lg"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      enterEditMode(!editMode);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-ink-2 transition-colors hover:bg-chip hover:text-ink"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-muted" />
+                    <span>{editMode ? '退出编辑模式' : '自定义布局'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      handleResetActiveView();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-ink-2 transition-colors hover:bg-chip hover:text-ink"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-muted" />
+                    <span>恢复默认布局</span>
+                  </button>
+
+                  <div className="my-1 border-t border-line-subtle" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      handleExportJson();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-ink-2 transition-colors hover:bg-chip hover:text-ink"
+                  >
+                    <Download className="h-3.5 w-3.5 text-muted" />
+                    <span>导出配置 (JSON)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      importFileRef.current?.click();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-ink-2 transition-colors hover:bg-chip hover:text-ink"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-muted" />
+                    <span>导入配置 (JSON)</span>
+                  </button>
+
+                  {!activeView.builtin && (
+                    <>
+                      <div className="my-1 border-t border-line-subtle" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          handleDeleteActiveView();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-err-ink transition-colors hover:bg-err-soft"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>删除当前视图</span>
+                      </button>
+                    </>
+                  )}
+                </div>
               )}
-            </button>
+            </div>
           </div>
         </div>
 
@@ -2137,12 +2203,12 @@ export function OverviewPage({
                 width={gridWidth}
                 breakpoints={{ lg: 1024, md: 768, sm: 0 }}
                 cols={{ lg: 12, md: 12, sm: 6 }}
-                rowHeight={56}
-                margin={[14, 14]}
+                rowHeight={DASHBOARD_GRID_ROW_HEIGHT}
+                margin={[14, DASHBOARD_GRID_MARGIN_Y]}
                 containerPadding={[0, 0]}
                 layouts={{
-                  lg: activeView.layout,
-                  md: activeView.layout,
+                  lg: effectiveLgLayout,
+                  md: effectiveLgLayout,
                   sm: compactSmLayout,
                 }}
                 dragConfig={{
