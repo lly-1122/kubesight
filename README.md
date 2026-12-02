@@ -1,4 +1,4 @@
-# KubeSight v1.3.1
+# KubeSight v1.3.2
 
 **轻量云原生 Kubernetes 监控、原生资源管理与 AI 智能排障工作台**
 
@@ -122,8 +122,8 @@ sudo -E bash deploy/install.sh
 ### 2. Docker 镜像构建（多节点 / 生产集群）
 
 ```bash
-docker build -t <your-registry>/kubesight-ui:v1.3.1 .
-docker push <your-registry>/kubesight-ui:v1.3.1
+docker build -t <your-registry>/kubesight-ui:v1.3.2 .
+docker push <your-registry>/kubesight-ui:v1.3.2
 ```
 
 随后修改 [deploy/kubesight-ui-deployment.yaml](./deploy/kubesight-ui-deployment.yaml) 中的镜像地址并应用清单，详细步骤见 [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)。
