@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.3.3 (2026-12-07)
+
+### 新增核心模块
+- **告警中心、6 渠道多路径通知与监控指挥大屏 (`#/alerts`)**：
+  - 对接 Alertmanager v2 实时告警与静默规则（`/am/alerts`、`/am/silences`、`/am/alerts/action`），自动关联 Prometheus 告警规则 PromQL，支持告警认领/确认、快捷静默、24h 告警趋势、4 Tab 告警详情抽屉以及一键跳转 AI 排障 / 指标探索器。
+  - 新增 **6 类多渠道告警路由**：钉钉机器人（支持 HMAC-SHA256 加签与 ActionCard/Markdown）、企业微信、飞书交互卡片（含签名校验）、SMTP/SMTPS HTML 邮件卡片、Telegram Bot（支持自定义反代 `apiBase` 与 `proxyUrl`）及通用 Webhook；支持按级别 / 集群 / 命名空间过滤、告警恢复通知（`send_resolved`）、5 套内置与自定义可复用消息模板、在线测试发送、凭据脱敏保存（`0600`）与投递审计日志。
+  - 新增全屏 **监控指挥大屏（`CommandCenterOverlay`）**：展示 0–100 综合健康度评分圆弧、告警级别分布环、实时告警流、热点分布条与 24h 投递成功率统计。
+- **指标与服务探索器 (`#/metrics`) 与高精度图表 (`ExplorerChart`)**：
+  - 新增 PromQL 表达式探索器，支持指标自动补全、常用查询预设、查询历史、`折线 / 面积 / 多序列堆叠柱状图` 切换与按峰值降序展示 Top-12；内置 Prometheus Exporter / Service Job 自动发现监控视图。
+  - 自研 `ExplorerChart` 采用 `ResizeObserver` 1:1 `viewBox` 渲染，升级为按时间戳精准对齐悬停读数（彻底解决稀疏 `topk()` 序列悬停偏移与边缘孤立点问题），并支持秒/毫秒时间戳自动归一化。
+- **多集群纳管与隔离 (`cluster-mgr`)**：
+  - 新增 [deploy/cluster-mgr.yaml](deploy/cluster-mgr.yaml) 与前端多集群接入向导（`ClusterOnboardingModal`），支持一键生成最小权限只读 Onboarding 清单、解析多 Context `kubeconfig` / Bearer Token / mTLS 凭据、SSRF 与回环地址拦截、顶栏多集群切换以及 PromQL 集群标签自动隔离。
+- **安全研判工作台 (`#/security` · AegisOps Bridge)**：
+  - 新增 [deploy/aegisops/](deploy/aegisops/) 仅绑定集群网桥的轻量宿主机桥接服务与前端 `SecurityOpsPage`，支持高频 40x 扫描、SQLi / 路径穿越 / 爆破等攻击检测、演练模拟注入、AI 安全研判及转交 KubeSight HITL 缓解处置。
+
+### 鉴权、公网访问与测试加固
+- **公网隧道真实 IP 识别与 3 次防爆破锁定**：[deploy/kubesight-auth.yaml](deploy/kubesight-auth.yaml) 优先提取 `CF-Connecting-IP`（适配 Cloudflare Tunnel 等反向代理公网访问场景，避免所有访客共享代理源 IP 触发误锁），并将 `(IP, username)` 阶梯锁定策略调整为 **3 次失败（5m）/ 6 次（30m）/ 10 次（60m）**。
+- **全栈自动化测试升级**：前端单元测试扩展至 **97 / 97**，Python 后端安全与业务单测扩展至 **49 / 49**，Playwright E2E 巡检扩展至 **114 项**（覆盖 3 档视口 × 7 页面、稀疏 `topk` 悬停对齐、告警中心与监控指挥大屏交互）。
+
 ## v1.3.2 (2026-12-02)
 
 ### 监控仪表盘 (`#/overview`) 视觉与交互打磨
