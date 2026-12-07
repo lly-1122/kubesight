@@ -1,0 +1,1296 @@
+# KubeSight Multi-Cluster Onboarding & Lifecycle Manager (`kubesight-cluster-mgr`)
+# Runs inside the `headlamp` namespace with strictly namespace-scoped least-privilege RBAC:
+#   - Can ONLY read/update `Secret/headlamp-extra-clusters` (never touches any other Secret)
+#   - Can ONLY patch `Deployment/headlamp` (to trigger graceful kubeconfig reload)
+#   - Strictly auth-gated behind Nginx `auth_request /_auth_verify` + CSRF header check
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubesight-cluster-mgr
+  namespace: headlamp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubesight-cluster-mgr
+  namespace: headlamp
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["headlamp-extra-clusters"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["headlamp"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubesight-cluster-mgr
+  namespace: headlamp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubesight-cluster-mgr
+subjects:
+  - kind: ServiceAccount
+    name: kubesight-cluster-mgr
+    namespace: headlamp
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubesight-cluster-mgr-code
+  namespace: headlamp
+data:
+  cluster_mgr.py: |
+    import base64
+    import datetime
+    import ipaddress
+    import json
+    import os
+    import re
+    import ssl
+    import tempfile
+    import textwrap
+    import time
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    LISTEN_PORT = int(os.getenv("LISTEN_PORT", "8086"))
+    HEADLAMP_NAMESPACE = os.getenv("HEADLAMP_NAMESPACE", "headlamp")
+    EXTRA_SECRET_NAME = os.getenv("EXTRA_SECRET_NAME", "headlamp-extra-clusters")
+    HEADLAMP_DEPLOY_NAME = os.getenv("HEADLAMP_DEPLOY_NAME", "headlamp")
+    HEADLAMP_SVC_URL = os.getenv("HEADLAMP_SVC_URL", "http://headlamp.headlamp.svc.cluster.local")
+    PROMETHEUS_SVC_URL = os.getenv(
+        "PROMETHEUS_SVC_URL",
+        "http://kube-prom-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090",
+    )
+    DEFAULT_REMOTE_WRITE_URL = os.getenv(
+        "DEFAULT_REMOTE_WRITE_URL",
+        "http://host.k3d.internal:30909/api/v1/write",
+    )
+    MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", "131072"))
+
+    CLUSTER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$")
+    RESERVED_NAMES = frozenset({"main", "all", "default", "in-cluster", "incluster", "local"})
+    FORBIDDEN_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "169.254.169.254"})
+
+    DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+
+    def validate_cluster_name(raw: str) -> tuple[str | None, str | None]:
+        name = str(raw or "").strip().lower()
+        if not name:
+            return None, "集群名称不能为空"
+        if name in RESERVED_NAMES:
+            return None, f"集群名称「{name}」为系统保留名，请更换其他名称（如 staging-east）"
+        if not CLUSTER_NAME_RE.match(name):
+            return None, "集群名称仅支持小写字母、数字和连字符（长度 2~32，首尾须为字母或数字）"
+        return name, None
+
+
+    def validate_k8s_server_url(raw: str) -> tuple[str | None, str | None]:
+        url = str(raw or "").strip().rstrip("/")
+        if not url:
+            return None, "Kubernetes API Server 地址不能为空"
+        if any(ord(c) < 0x20 or c.isspace() for c in url):
+            return None, "API Server 地址包含非法空白或控制字符"
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https":
+            return None, "API Server 地址必须使用 https:// 协议"
+        if parsed.username or parsed.password:
+            return None, "API Server 地址不允许嵌入用户名或密码"
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return None, "API Server 缺少有效主机名或 IP"
+        if host in FORBIDDEN_HOSTS:
+            return (
+                None,
+                f"API Server 地址不能为 {host}（Pod 内回环地址无法指向目标集群，请改为目标集群可达的宿主机/局域网 IP）",
+            )
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+                return None, f"API Server 地址 {host} 为回环或链路本地地址，拒绝连接"
+        except ValueError:
+            pass
+        if parsed.port is not None and not (1 <= parsed.port <= 65535):
+            return None, "API Server 端口无效"
+        return url, None
+
+
+    def validate_remote_write_url(raw: str) -> tuple[str | None, str | None]:
+        url = str(raw or "").strip()
+        if not url:
+            return DEFAULT_REMOTE_WRITE_URL, None
+        if any(ord(c) < 0x20 or c in (" ", "\t", '"', "'", "\n", "\r") for c in url):
+            return None, "Remote Write 地址包含非法字符"
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None, "Remote Write 地址须为合法的 http:// 或 https:// URL"
+        return url, None
+
+
+    def _strip_yaml_quotes(val: str) -> str:
+        s = val.strip()
+        if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+            return s[1:-1]
+        return s
+
+
+    def parse_kubeconfig_multi(raw_text: str) -> list[dict]:
+        """
+        Pure-stdlib parser for Kubernetes kubeconfig (JSON or YAML).
+        Returns normalized cluster entries:
+          [{"name": str, "server": str, "ca_data": str, "insecure": bool,
+            "token": str, "client_cert_data": str, "client_key_data": str}]
+        """
+        text = str(raw_text or "").strip()
+        if not text:
+            return []
+
+        # 1) Fast path: JSON kubeconfig
+        if text.startswith("{"):
+            obj = json.loads(text)
+            return _normalize_kubeconfig_dict(obj)
+
+        # 2) Pure-stdlib YAML parser tailored to Kubernetes Config schema
+        clusters_map = {}
+        users_map = {}
+        contexts_list = []
+
+        section = None
+        cur_item = None
+        sub_section = None
+
+        def flush_item():
+            nonlocal cur_item
+            if not cur_item or not section:
+                cur_item = None
+                return
+            if section == "clusters":
+                cname = cur_item.get("name", "")
+                if cname:
+                    clusters_map[cname] = dict(cur_item)
+            elif section == "users":
+                uname = cur_item.get("name", "")
+                if uname:
+                    users_map[uname] = dict(cur_item)
+            elif section == "contexts":
+                contexts_list.append(dict(cur_item))
+            cur_item = None
+
+        for raw_line in text.splitlines():
+            stripped_comment = raw_line.strip()
+            if not stripped_comment or stripped_comment.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            line = raw_line.strip()
+
+            # Top-level keys (indent == 0 and NOT a sequence item `- ...`)
+            if indent == 0 and not line.startswith("- "):
+                flush_item()
+                sub_section = None
+                if line.startswith("clusters:"):
+                    section = "clusters"
+                    if line.endswith("[]"):
+                        section = None
+                elif line.startswith("users:"):
+                    section = "users"
+                    if line.endswith("[]"):
+                        section = None
+                elif line.startswith("contexts:"):
+                    section = "contexts"
+                    if line.endswith("[]"):
+                        section = None
+                else:
+                    section = None
+                continue
+
+            if section not in ("clusters", "users", "contexts"):
+                continue
+
+            if line.startswith("- "):
+                flush_item()
+                cur_item = {}
+                sub_section = None
+                rest = line[2:].strip()
+                if ":" in rest:
+                    k, v = rest.split(":", 1)
+                    k = k.strip()
+                    v = _strip_yaml_quotes(v)
+                    if k in ("cluster", "user", "context") and not v:
+                        sub_section = k
+                    else:
+                        cur_item[k] = v
+                continue
+
+            if cur_item is None:
+                continue
+
+            if ":" in line:
+                k, v = line.split(":", 1)
+                k = k.strip()
+                v = _strip_yaml_quotes(v)
+                if k in ("cluster", "user", "context") and not v:
+                    sub_section = k
+                    continue
+                if k == "name" and indent <= 4:
+                    sub_section = None
+                    cur_item["name"] = v
+                    continue
+                if sub_section in ("cluster", "user", "context"):
+                    cur_item[f"{sub_section}.{k}"] = v
+                else:
+                    cur_item[k] = v
+
+        flush_item()
+
+        entries = []
+        if contexts_list:
+            for ctx in contexts_list:
+                ctx_name = ctx.get("name") or ctx.get("context.cluster") or ""
+                cl_ref = ctx.get("context.cluster") or ctx_name
+                us_ref = ctx.get("context.user") or ""
+                cl = clusters_map.get(cl_ref) or (next(iter(clusters_map.values())) if clusters_map else {})
+                us = users_map.get(us_ref) or (next(iter(users_map.values())) if users_map else {})
+                server = cl.get("cluster.server") or cl.get("server") or ""
+                if not server:
+                    continue
+                entries.append({
+                    "name": ctx_name or cl_ref,
+                    "server": server,
+                    "ca_data": cl.get("cluster.certificate-authority-data") or cl.get("certificate-authority-data") or "",
+                    "insecure": str(cl.get("cluster.insecure-skip-tls-verify") or cl.get("insecure-skip-tls-verify") or "").lower() == "true",
+                    "token": us.get("user.token") or us.get("token") or "",
+                    "client_cert_data": us.get("user.client-certificate-data") or us.get("client-certificate-data") or "",
+                    "client_key_data": us.get("user.client-key-data") or us.get("client-key-data") or "",
+                })
+        elif clusters_map:
+            us = next(iter(users_map.values())) if users_map else {}
+            for cname, cl in clusters_map.items():
+                server = cl.get("cluster.server") or cl.get("server") or ""
+                if not server:
+                    continue
+                entries.append({
+                    "name": cname,
+                    "server": server,
+                    "ca_data": cl.get("cluster.certificate-authority-data") or cl.get("certificate-authority-data") or "",
+                    "insecure": str(cl.get("cluster.insecure-skip-tls-verify") or cl.get("insecure-skip-tls-verify") or "").lower() == "true",
+                    "token": us.get("user.token") or us.get("token") or "",
+                    "client_cert_data": us.get("user.client-certificate-data") or us.get("client-certificate-data") or "",
+                    "client_key_data": us.get("user.client-key-data") or us.get("client-key-data") or "",
+                })
+        return entries
+
+
+    def _normalize_kubeconfig_dict(obj: dict) -> list[dict]:
+        if not isinstance(obj, dict):
+            return []
+        clusters_map = {}
+        for item in obj.get("clusters") or []:
+            if isinstance(item, dict) and item.get("name"):
+                clusters_map[item["name"]] = item.get("cluster") or {}
+        users_map = {}
+        for item in obj.get("users") or []:
+            if isinstance(item, dict) and item.get("name"):
+                users_map[item["name"]] = item.get("user") or {}
+        entries = []
+        contexts = obj.get("contexts") or []
+        if contexts:
+            for ctx in contexts:
+                if not isinstance(ctx, dict):
+                    continue
+                cinfo = ctx.get("context") or {}
+                cl = clusters_map.get(cinfo.get("cluster") or "") or {}
+                us = users_map.get(cinfo.get("user") or "") or {}
+                if not cl.get("server"):
+                    continue
+                entries.append({
+                    "name": str(ctx.get("name") or cinfo.get("cluster") or ""),
+                    "server": str(cl.get("server") or ""),
+                    "ca_data": str(cl.get("certificate-authority-data") or ""),
+                    "insecure": bool(cl.get("insecure-skip-tls-verify")),
+                    "token": str(us.get("token") or ""),
+                    "client_cert_data": str(us.get("client-certificate-data") or ""),
+                    "client_key_data": str(us.get("client-key-data") or ""),
+                })
+        return entries
+
+
+    def dump_kubeconfig_yaml(entries: list[dict]) -> str:
+        """Serializes normalized cluster entries into clean, standard multi-context kubeconfig YAML."""
+        if not entries:
+            return "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n"
+        lines = ["apiVersion: v1", "kind: Config", "clusters:"]
+        for e in entries:
+            name = e["name"]
+            lines.append(f"- name: {json.dumps(name)}")
+            lines.append("  cluster:")
+            lines.append(f"    server: {json.dumps(e['server'])}")
+            if e.get("ca_data"):
+                lines.append(f"    certificate-authority-data: {json.dumps(e['ca_data'])}")
+            elif e.get("insecure"):
+                lines.append("    insecure-skip-tls-verify: true")
+        lines.append("contexts:")
+        for e in entries:
+            name = e["name"]
+            lines.append(f"- name: {json.dumps(name)}")
+            lines.append("  context:")
+            lines.append(f"    cluster: {json.dumps(name)}")
+            lines.append(f"    user: {json.dumps(name + '-user')}")
+        lines.append(f"current-context: {json.dumps(entries[0]['name'])}")
+        lines.append("users:")
+        for e in entries:
+            name = e["name"]
+            lines.append(f"- name: {json.dumps(name + '-user')}")
+            lines.append("  user:")
+            if e.get("token"):
+                lines.append(f"    token: {json.dumps(e['token'])}")
+            if e.get("client_cert_data") and e.get("client_key_data"):
+                lines.append(f"    client-certificate-data: {json.dumps(e['client_cert_data'])}")
+                lines.append(f"    client-key-data: {json.dumps(e['client_key_data'])}")
+        return "\n".join(lines) + "\n"
+
+
+    def parse_incoming_cluster_payload(body: dict) -> tuple[dict | None, str | None]:
+        name, err = validate_cluster_name(body.get("name") or "")
+        if err:
+            return None, err
+
+        raw_kc = str(body.get("kubeconfig") or "").strip()
+        if raw_kc:
+            parsed_list = parse_kubeconfig_multi(raw_kc)
+            if not parsed_list:
+                return None, "无法从粘贴的 kubeconfig 中解析出有效的 clusters/server 配置"
+            entry = dict(parsed_list[0])
+            entry["name"] = name
+            # Optional explicit server override (helpful when pasting k3d 0.0.0.0 kubeconfig)
+            override_srv = str(body.get("serverOverride") or "").strip()
+            if override_srv:
+                entry["server"] = override_srv
+        else:
+            entry = {
+                "name": name,
+                "server": str(body.get("server") or "").strip(),
+                "ca_data": str(body.get("caData") or "").strip(),
+                "insecure": bool(body.get("insecureSkipTlsVerify")),
+                "token": str(body.get("token") or "").strip(),
+                "client_cert_data": str(body.get("clientCertData") or "").strip(),
+                "client_key_data": str(body.get("clientKeyData") or "").strip(),
+            }
+
+        server, s_err = validate_k8s_server_url(entry.get("server") or "")
+        if s_err:
+            return None, s_err
+        entry["server"] = server
+
+        has_token = bool(entry.get("token"))
+        has_mtls = bool(entry.get("client_cert_data") and entry.get("client_key_data"))
+        if not has_token and not has_mtls:
+            return None, "缺少认证凭据：请提供 Bearer Token 或完整的客户端证书（client-certificate-data + client-key-data）"
+
+        # Validate base64 fields cleanly
+        for fld, label in (
+            ("ca_data", "CA 证书 (certificate-authority-data)"),
+            ("client_cert_data", "客户端证书"),
+            ("client_key_data", "客户端私钥"),
+        ):
+            val = entry.get(fld) or ""
+            if val:
+                try:
+                    decoded = base64.b64decode(val, validate=True)
+                    if b"BEGIN" not in decoded:
+                        return None, f"{label} 不是有效的 Base64 PEM 证书"
+                except Exception:
+                    return None, f"{label} Base64 解码失败，请检查是否粘贴完整"
+
+        return entry, None
+
+
+    def probe_cluster_entry(entry: dict, timeout: int = 6) -> dict:
+        """Performs a live read-only pre-flight check against target K8s API (/version + /api/v1/nodes)."""
+        t0 = time.monotonic()
+        tmp_files = []
+        try:
+            ctx = ssl.create_default_context()
+            if entry.get("ca_data"):
+                ca_pem = base64.b64decode(entry["ca_data"])
+                ctx.load_verify_locations(cadata=ca_pem.decode("utf-8", "replace"))
+            elif entry.get("insecure"):
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            else:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+
+            if entry.get("client_cert_data") and entry.get("client_key_data"):
+                cf = tempfile.NamedTemporaryFile(delete=False)
+                kf = tempfile.NamedTemporaryFile(delete=False)
+                cf.write(base64.b64decode(entry["client_cert_data"]))
+                kf.write(base64.b64decode(entry["client_key_data"]))
+                cf.close()
+                kf.close()
+                tmp_files.extend([cf.name, kf.name])
+                ctx.load_cert_chain(certfile=cf.name, keyfile=kf.name)
+
+            headers = {"Accept": "application/json"}
+            if entry.get("token"):
+                headers["Authorization"] = f"Bearer {entry['token']}"
+
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            req_ver = urllib.request.Request(f"{entry['server']}/version", headers=headers, method="GET")
+            with opener.open(req_ver, timeout=timeout) as r:
+                ver_json = json.loads(r.read().decode("utf-8", "replace"))
+            k8s_version = str(ver_json.get("gitVersion") or ver_json.get("major") or "unknown")
+
+            node_count = None
+            try:
+                req_nodes = urllib.request.Request(f"{entry['server']}/api/v1/nodes", headers=headers, method="GET")
+                with opener.open(req_nodes, timeout=timeout) as rn:
+                    nodes_json = json.loads(rn.read().decode("utf-8", "replace"))
+                    items = nodes_json.get("items")
+                    if isinstance(items, list):
+                        node_count = len(items)
+            except urllib.error.HTTPError as ne:
+                if ne.code == 403:
+                    return {
+                        "ok": False,
+                        "error": "已连通 API Server，但当前凭据无权列出 Nodes（403 Forbidden），请先在目标集群执行第 1 步只读 RBAC 清单",
+                    }
+                raise
+
+            latency_ms = int(round((time.monotonic() - t0) * 1000))
+            return {
+                "ok": True,
+                "k8sVersion": k8s_version,
+                "nodeCount": node_count,
+                "latencyMs": latency_ms,
+            }
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                return {"ok": False, "error": "认证失败 (HTTP 401 Unauthorized)：请检查 Token 或客户端证书是否正确"}
+            if e.code == 403:
+                return {"ok": False, "error": "权限不足 (HTTP 403 Forbidden)：请确认已为 ServiceAccount 绑定只读 ClusterRole"}
+            return {"ok": False, "error": f"目标 API Server 返回 HTTP {e.code}"}
+        except ssl.SSLError as e:
+            return {"ok": False, "error": f"TLS 证书校验失败：{e.reason if hasattr(e, 'reason') else e}"}
+        except Exception as e:
+            return {"ok": False, "error": f"无法连接到目标集群 API：{e}"}
+        finally:
+            for p in tmp_files:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
+    def generate_onboarding_manifest(
+        cluster_name: str,
+        include_monitoring: bool = True,
+        remote_write_url: str = DEFAULT_REMOTE_WRITE_URL,
+    ) -> dict:
+        rbac_yaml = textwrap.dedent("""
+            # ============================================================
+            # 1. KubeSight 最小权限只读访问凭据 (headlamp-viewer)
+            #    零 Secret 读取权限、零写操作权限
+            # ============================================================
+            apiVersion: v1
+            kind: ServiceAccount
+            metadata:
+              name: headlamp-viewer
+              namespace: kube-system
+            ---
+            apiVersion: v1
+            kind: Secret
+            metadata:
+              name: headlamp-viewer-token
+              namespace: kube-system
+              annotations:
+                kubernetes.io/service-account.name: headlamp-viewer
+            type: kubernetes.io/service-account-token
+            ---
+            apiVersion: rbac.authorization.k8s.io/v1
+            kind: ClusterRole
+            metadata:
+              name: headlamp-readonly-viewer
+            rules:
+              - apiGroups: [""]
+                resources: ["nodes", "namespaces", "pods", "pods/log", "services", "endpoints", "events", "configmaps", "persistentvolumes", "persistentvolumeclaims", "serviceaccounts", "replicationcontrollers", "resourcequotas", "limitranges"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["apps"]
+                resources: ["deployments", "daemonsets", "replicasets", "statefulsets"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["batch"]
+                resources: ["jobs", "cronjobs"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["networking.k8s.io"]
+                resources: ["ingresses", "networkpolicies", "ingressclasses"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["storage.k8s.io"]
+                resources: ["storageclasses"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["autoscaling"]
+                resources: ["horizontalpodautoscalers"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["policy"]
+                resources: ["poddisruptionbudgets"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["discovery.k8s.io"]
+                resources: ["endpointslices"]
+                verbs: ["get", "list", "watch"]
+              - apiGroups: ["metrics.k8s.io"]
+                resources: ["nodes", "pods"]
+                verbs: ["get", "list"]
+            ---
+            apiVersion: rbac.authorization.k8s.io/v1
+            kind: ClusterRoleBinding
+            metadata:
+              name: headlamp-readonly-viewer
+            roleRef:
+              apiGroup: rbac.authorization.k8s.io
+              kind: ClusterRole
+              name: headlamp-readonly-viewer
+            subjects:
+              - kind: ServiceAccount
+                name: headlamp-viewer
+                namespace: kube-system
+        """).strip()
+
+        monitoring_yaml = ""
+        if include_monitoring:
+            monitoring_yaml = textwrap.dedent(f"""
+                ---
+                # ============================================================
+                # 2. 轻量全节点监控采集套件（DaemonSet 自动覆盖所有节点）
+                #    通过 Remote Write 携带 cluster="{cluster_name}" 推送至主中心
+                # ============================================================
+                apiVersion: v1
+                kind: Namespace
+                metadata:
+                  name: monitoring
+                ---
+                apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: kube-state-metrics
+                  namespace: monitoring
+                ---
+                apiVersion: rbac.authorization.k8s.io/v1
+                kind: ClusterRole
+                metadata:
+                  name: kube-state-metrics
+                rules:
+                  - apiGroups: [""]
+                    resources: ["configmaps", "nodes", "pods", "services", "serviceaccounts", "resourcequotas", "replicationcontrollers", "limitranges", "persistentvolumeclaims", "persistentvolumes", "namespaces", "endpoints"]
+                    verbs: ["list", "watch"]
+                  - apiGroups: ["apps"]
+                    resources: ["statefulsets", "daemonsets", "deployments", "replicasets"]
+                    verbs: ["list", "watch"]
+                  - apiGroups: ["batch"]
+                    resources: ["cronjobs", "jobs"]
+                    verbs: ["list", "watch"]
+                  - apiGroups: ["autoscaling"]
+                    resources: ["horizontalpodautoscalers"]
+                    verbs: ["list", "watch"]
+                  - apiGroups: ["policy"]
+                    resources: ["poddisruptionbudgets"]
+                    verbs: ["list", "watch"]
+                  - apiGroups: ["storage.k8s.io"]
+                    resources: ["storageclasses", "volumeattachments"]
+                    verbs: ["list", "watch"]
+                  - apiGroups: ["networking.k8s.io"]
+                    resources: ["networkpolicies", "ingresses"]
+                    verbs: ["list", "watch"]
+                  - apiGroups: ["coordination.k8s.io"]
+                    resources: ["leases"]
+                    verbs: ["list", "watch"]
+                ---
+                apiVersion: rbac.authorization.k8s.io/v1
+                kind: ClusterRoleBinding
+                metadata:
+                  name: kube-state-metrics
+                roleRef:
+                  apiGroup: rbac.authorization.k8s.io
+                  kind: ClusterRole
+                  name: kube-state-metrics
+                subjects:
+                  - kind: ServiceAccount
+                    name: kube-state-metrics
+                    namespace: monitoring
+                ---
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: kube-state-metrics
+                  namespace: monitoring
+                spec:
+                  replicas: 1
+                  selector:
+                    matchLabels:
+                      app: kube-state-metrics
+                  template:
+                    metadata:
+                      labels:
+                        app: kube-state-metrics
+                    spec:
+                      serviceAccountName: kube-state-metrics
+                      containers:
+                        - name: kube-state-metrics
+                          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0
+                          imagePullPolicy: IfNotPresent
+                          ports:
+                            - name: http-metrics
+                              containerPort: 8080
+                          resources:
+                            requests:
+                              cpu: 20m
+                              memory: 32Mi
+                            limits:
+                              cpu: 200m
+                              memory: 128Mi
+                ---
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: kube-state-metrics
+                  namespace: monitoring
+                spec:
+                  selector:
+                    app: kube-state-metrics
+                  ports:
+                    - name: http-metrics
+                      port: 8080
+                      targetPort: 8080
+                ---
+                apiVersion: apps/v1
+                kind: DaemonSet
+                metadata:
+                  name: node-exporter
+                  namespace: monitoring
+                spec:
+                  selector:
+                    matchLabels:
+                      app: node-exporter
+                  template:
+                    metadata:
+                      labels:
+                        app: node-exporter
+                    spec:
+                      hostNetwork: true
+                      hostPID: true
+                      tolerations:
+                        - operator: Exists
+                      containers:
+                        - name: node-exporter
+                          image: quay.io/prometheus/node-exporter:v1.13.1-distroless
+                          imagePullPolicy: IfNotPresent
+                          args:
+                            - --path.procfs=/host/proc
+                            - --path.sysfs=/host/sys
+                            - --path.rootfs=/host/root
+                            - --web.listen-address=0.0.0.0:9100
+                            - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+|var/lib/kubelet/.+)($|/)
+                          ports:
+                            - name: metrics
+                              containerPort: 9100
+                          resources:
+                            requests:
+                              cpu: 10m
+                              memory: 16Mi
+                            limits:
+                              cpu: 100m
+                              memory: 64Mi
+                          volumeMounts:
+                            - name: proc
+                              mountPath: /host/proc
+                              readOnly: true
+                            - name: sys
+                              mountPath: /host/sys
+                              readOnly: true
+                            - name: root
+                              mountPath: /host/root
+                              readOnly: true
+                      volumes:
+                        - name: proc
+                          hostPath:
+                            path: /proc
+                        - name: sys
+                          hostPath:
+                            path: /sys
+                        - name: root
+                          hostPath:
+                            path: /
+                ---
+                apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: prometheus-agent
+                  namespace: monitoring
+                ---
+                apiVersion: rbac.authorization.k8s.io/v1
+                kind: ClusterRole
+                metadata:
+                  name: prometheus-agent
+                rules:
+                  - apiGroups: [""]
+                    resources: ["nodes", "nodes/proxy", "nodes/metrics", "services", "endpoints", "pods"]
+                    verbs: ["get", "list", "watch"]
+                  - nonResourceURLs: ["/metrics", "/metrics/cadvisor"]
+                    verbs: ["get"]
+                ---
+                apiVersion: rbac.authorization.k8s.io/v1
+                kind: ClusterRoleBinding
+                metadata:
+                  name: prometheus-agent
+                roleRef:
+                  apiGroup: rbac.authorization.k8s.io
+                  kind: ClusterRole
+                  name: prometheus-agent
+                subjects:
+                  - kind: ServiceAccount
+                    name: prometheus-agent
+                    namespace: monitoring
+                ---
+                apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: prometheus-agent-config
+                  namespace: monitoring
+                data:
+                  prometheus.yml: |
+                    global:
+                      scrape_interval: 15s
+                      scrape_timeout: 10s
+                      external_labels:
+                        cluster: {cluster_name}
+                    remote_write:
+                      - url: {remote_write_url}
+                        queue_config:
+                          max_samples_per_send: 2000
+                          batch_send_deadline: 5s
+                    scrape_configs:
+                      - job_name: kube-state-metrics
+                        static_configs:
+                          - targets: ["kube-state-metrics.monitoring.svc.cluster.local:8080"]
+                      - job_name: node-exporter
+                        kubernetes_sd_configs:
+                          - role: pod
+                            namespaces:
+                              names: ["monitoring"]
+                        relabel_configs:
+                          - source_labels: [__meta_kubernetes_pod_label_app]
+                            action: keep
+                            regex: node-exporter
+                          - source_labels: [__meta_kubernetes_pod_host_ip]
+                            target_label: __address__
+                            replacement: ${{1}}:9100
+                          - source_labels: [__meta_kubernetes_pod_host_ip]
+                            target_label: instance
+                            replacement: ${{1}}:9100
+                          - source_labels: [__meta_kubernetes_pod_node_name]
+                            target_label: node
+                      - job_name: kubelet-cadvisor
+                        scheme: https
+                        honor_timestamps: false
+                        tls_config:
+                          insecure_skip_verify: true
+                        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+                        metrics_path: /metrics/cadvisor
+                        kubernetes_sd_configs:
+                          - role: node
+                        relabel_configs:
+                          - source_labels: [__meta_kubernetes_node_name]
+                            target_label: node
+                ---
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: prometheus-agent
+                  namespace: monitoring
+                spec:
+                  replicas: 1
+                  selector:
+                    matchLabels:
+                      app: prometheus-agent
+                  template:
+                    metadata:
+                      labels:
+                        app: prometheus-agent
+                    spec:
+                      serviceAccountName: prometheus-agent
+                      containers:
+                        - name: prometheus-agent
+                          image: quay.io/prometheus/prometheus:v3.16.0-distroless
+                          imagePullPolicy: IfNotPresent
+                          args:
+                            - --agent
+                            - --config.file=/etc/prometheus/prometheus.yml
+                            - --storage.agent.path=/prometheus
+                          ports:
+                            - name: http
+                              containerPort: 9090
+                          resources:
+                            requests:
+                              cpu: 30m
+                              memory: 64Mi
+                            limits:
+                              cpu: 300m
+                              memory: 256Mi
+                          volumeMounts:
+                            - name: config
+                              mountPath: /etc/prometheus
+                            - name: data
+                              mountPath: /prometheus
+                      volumes:
+                        - name: config
+                          configMap:
+                            name: prometheus-agent-config
+                        - name: data
+                          emptyDir: {{}}
+            """).strip()
+
+        full_yaml = (rbac_yaml.rstrip() + "\n" + monitoring_yaml.lstrip()).strip() + "\n"
+
+        extract_cmd = (
+            "TOKEN=$(kubectl get secret headlamp-viewer-token -n kube-system -o jsonpath='{.data.token}' | base64 -d) && "
+            "CA=$(kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}') && "
+            "SERVER=$(kubectl config view --raw -o jsonpath='{.clusters[0].cluster.server}') && "
+            f'printf "apiVersion: v1\\nkind: Config\\nclusters:\\n- name: {cluster_name}\\n  cluster:\\n    server: %s\\n    certificate-authority-data: %s\\ncontexts:\\n- name: {cluster_name}\\n  context:\\n    cluster: {cluster_name}\\n    user: headlamp-viewer\\ncurrent-context: {cluster_name}\\nusers:\\n- name: headlamp-viewer\\n  user:\\n    token: %s\\n" "$SERVER" "$CA" "$TOKEN"'
+        )
+        return {
+            "ok": True,
+            "clusterName": cluster_name,
+            "includeMonitoring": include_monitoring,
+            "remoteWriteUrl": remote_write_url,
+            "manifestYaml": full_yaml,
+            "applyCommand": f"cat <<'EOF' | kubectl apply -f -\n{full_yaml}EOF",
+            "extractKubeconfigCommand": extract_cmd,
+        }
+
+
+    def _k8s_incluster_request(method: str, path: str, body_obj=None, content_type="application/json"):
+        host = os.getenv("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc")
+        port = os.getenv("KUBERNETES_SERVICE_PORT", "443")
+        with open(SA_TOKEN_PATH, "r", encoding="utf-8") as f:
+            token = f.read().strip()
+        ctx = ssl.create_default_context(cafile=SA_CA_PATH)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        data = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        if data is not None:
+            headers["Content-Type"] = content_type
+        url = f"https://{host}:{port}{path}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with opener.open(req, timeout=10) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+
+
+    def read_extra_clusters_from_secret() -> list[dict]:
+        try:
+            sec = _k8s_incluster_request(
+                "GET",
+                f"/api/v1/namespaces/{HEADLAMP_NAMESPACE}/secrets/{EXTRA_SECRET_NAME}",
+            )
+            b64 = (sec.get("data") or {}).get("kubeconfig") or ""
+            if not b64:
+                return []
+            raw_yaml = base64.b64decode(b64).decode("utf-8", "replace")
+            return parse_kubeconfig_multi(raw_yaml)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return []
+            raise
+
+
+    def write_extra_clusters_to_secret(entries: list[dict]) -> None:
+        yaml_text = dump_kubeconfig_yaml(entries)
+        b64_text = base64.b64encode(yaml_text.encode("utf-8")).decode("ascii")
+        payload = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": EXTRA_SECRET_NAME,
+                "namespace": HEADLAMP_NAMESPACE,
+            },
+            "type": "Opaque",
+            "data": {"kubeconfig": b64_text},
+        }
+        try:
+            _k8s_incluster_request(
+                "PUT",
+                f"/api/v1/namespaces/{HEADLAMP_NAMESPACE}/secrets/{EXTRA_SECRET_NAME}",
+                body_obj=payload,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                _k8s_incluster_request(
+                    "POST",
+                    f"/api/v1/namespaces/{HEADLAMP_NAMESPACE}/secrets",
+                    body_obj=payload,
+                )
+            else:
+                raise
+
+
+    def trigger_headlamp_reload() -> None:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        patch = {
+            "spec": {
+                "template": {
+                    "metadata": {
+                        "annotations": {
+                            "kubectl.kubernetes.io/restartedAt": now_iso,
+                        }
+                    }
+                }
+            }
+        }
+        _k8s_incluster_request(
+            "PATCH",
+            f"/apis/apps/v1/namespaces/{HEADLAMP_NAMESPACE}/deployments/{HEADLAMP_DEPLOY_NAME}",
+            body_obj=patch,
+            content_type="application/strategic-merge-patch+json",
+        )
+
+
+    def wait_for_headlamp_cluster(cluster_name: str, expect_present: bool, timeout_sec: int = 18) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                with DIRECT_OPENER.open(f"{HEADLAMP_SVC_URL}/headlamp/config", timeout=3) as r:
+                    cfg = json.loads(r.read().decode("utf-8", "replace"))
+                names = {c.get("name") for c in (cfg.get("clusters") or []) if isinstance(c, dict)}
+                if expect_present and cluster_name in names:
+                    return True
+                if not expect_present and cluster_name not in names:
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.8)
+        return False
+
+
+    def fetch_prom_cluster_node_counts() -> dict[str, int]:
+        counts: dict[str, int] = {}
+        try:
+            q = urllib.parse.quote("count by (cluster) (kube_node_info)")
+            with DIRECT_OPENER.open(f"{PROMETHEUS_SVC_URL}/api/v1/query?query={q}", timeout=4) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            for item in (data.get("data") or {}).get("result") or []:
+                cl = (item.get("metric") or {}).get("cluster") or "main"
+                val = int(float(item["value"][1]))
+                counts[cl] = val
+        except Exception:
+            pass
+        return counts
+
+
+    def probe_headlamp_cluster_status(cluster_id: str) -> tuple[bool, str | None, int | None]:
+        safe = urllib.parse.quote(cluster_id, safe="")
+        try:
+            with DIRECT_OPENER.open(f"{HEADLAMP_SVC_URL}/headlamp/clusters/{safe}/version", timeout=4) as r:
+                ver = json.loads(r.read().decode("utf-8", "replace"))
+            k8s_ver = str(ver.get("gitVersion") or "")
+            node_cnt = None
+            try:
+                with DIRECT_OPENER.open(f"{HEADLAMP_SVC_URL}/headlamp/clusters/{safe}/api/v1/nodes", timeout=4) as rn:
+                    nd = json.loads(rn.read().decode("utf-8", "replace"))
+                    if isinstance(nd.get("items"), list):
+                        node_cnt = len(nd["items"])
+            except Exception:
+                pass
+            return True, k8s_ver, node_cnt
+        except Exception:
+            return False, None, None
+
+
+    def list_clusters_snapshot() -> list[dict]:
+        prom_counts = fetch_prom_cluster_node_counts()
+        main_ok, main_ver, main_nodes = probe_headlamp_cluster_status("main")
+        items = [
+            {
+                "id": "main",
+                "name": "main",
+                "server": "in-cluster",
+                "source": "incluster",
+                "removable": False,
+                "reachable": main_ok,
+                "k8sVersion": main_ver,
+                "nodeCount": main_nodes if main_nodes is not None else prom_counts.get("main"),
+                "metricsActive": "main" in prom_counts,
+            }
+        ]
+        extras = read_extra_clusters_from_secret()
+        for e in extras:
+            cid = e["name"]
+            ok, ver, ncnt = probe_headlamp_cluster_status(cid)
+            items.append({
+                "id": cid,
+                "name": cid,
+                "server": e.get("server") or "",
+                "source": "kubeconfig",
+                "removable": True,
+                "reachable": ok,
+                "k8sVersion": ver,
+                "nodeCount": ncnt if ncnt is not None else prom_counts.get(cid),
+                "metricsActive": cid in prom_counts,
+            })
+        return items
+
+
+    class ClusterMgrHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _send_json(self, status: int, obj: dict):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self) -> tuple[dict | None, str | None, int]:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None, "无效的 Content-Length", 400
+            if length < 0 or length > MAX_BODY_BYTES:
+                return None, "请求体过大（上限 128KB）", 413
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                obj = json.loads(raw.decode("utf-8", "replace"))
+                if not isinstance(obj, dict):
+                    return None, "请求体必须为 JSON 对象", 400
+                return obj, None, 200
+            except Exception:
+                return None, "JSON 格式解析失败", 400
+
+        def _check_csrf(self) -> bool:
+            return self.headers.get("X-KubeSight-Auth") == "1"
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path in ("/healthz", "/health", "/"):
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/cluster-mgr/clusters":
+                try:
+                    clusters = list_clusters_snapshot()
+                    self._send_json(200, {
+                        "ok": True,
+                        "clusters": clusters,
+                        "defaultRemoteWriteUrl": DEFAULT_REMOTE_WRITE_URL,
+                    })
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": f"读取集群列表失败：{e}"})
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            if not self._check_csrf():
+                self._send_json(403, {"ok": False, "error": "缺少 CSRF 保护请求头 (X-KubeSight-Auth)"})
+                return
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            body, err, code = self._read_json_body()
+            if err:
+                self._send_json(code, {"ok": False, "error": err})
+                return
+
+            if path == "/cluster-mgr/manifest":
+                cname, cerr = validate_cluster_name(body.get("clusterName") or body.get("name") or "")
+                if cerr:
+                    self._send_json(400, {"ok": False, "error": cerr})
+                    return
+                rw_url, rerr = validate_remote_write_url(body.get("remoteWriteUrl") or "")
+                if rerr:
+                    self._send_json(400, {"ok": False, "error": rerr})
+                    return
+                include_mon = bool(body.get("includeMonitoring", True))
+                self._send_json(200, generate_onboarding_manifest(cname, include_mon, rw_url))
+                return
+
+            if path == "/cluster-mgr/clusters/test":
+                entry, perr = parse_incoming_cluster_payload(body)
+                if perr:
+                    self._send_json(400, {"ok": False, "error": perr})
+                    return
+                res = probe_cluster_entry(entry)
+                self._send_json(200 if res.get("ok") else 422, res)
+                return
+
+            if path == "/cluster-mgr/clusters":
+                entry, perr = parse_incoming_cluster_payload(body)
+                if perr:
+                    self._send_json(400, {"ok": False, "error": perr})
+                    return
+                if not body.get("skipConnectivityCheck"):
+                    probe = probe_cluster_entry(entry)
+                    if not probe.get("ok"):
+                        self._send_json(422, probe)
+                        return
+                try:
+                    existing = read_extra_clusters_from_secret()
+                    updated = [e for e in existing if e["name"] != entry["name"]]
+                    updated.append(entry)
+                    write_extra_clusters_to_secret(updated)
+                    trigger_headlamp_reload()
+                    ready = wait_for_headlamp_cluster(entry["name"], expect_present=True, timeout_sec=20)
+                    print(f"[CLUSTER-MGR] Onboarded cluster={entry['name']} server={entry['server']} headlampReady={ready}", flush=True)
+                    self._send_json(200, {
+                        "ok": True,
+                        "clusterId": entry["name"],
+                        "headlampReady": ready,
+                        "clusters": list_clusters_snapshot(),
+                    })
+                except Exception as e:
+                    print(f"[CLUSTER-MGR] Onboard error: {e}", flush=True)
+                    self._send_json(500, {"ok": False, "error": f"保存集群配置失败：{e}"})
+                return
+
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_DELETE(self):
+            if not self._check_csrf():
+                self._send_json(403, {"ok": False, "error": "缺少 CSRF 保护请求头 (X-KubeSight-Auth)"})
+                return
+            path = self.path.split("?", 1)[0].rstrip("/")
+            prefix = "/cluster-mgr/clusters/"
+            if not path.startswith(prefix):
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+            raw_name = urllib.parse.unquote(path[len(prefix):]).strip()
+            cname, cerr = validate_cluster_name(raw_name)
+            if cerr:
+                self._send_json(400, {"ok": False, "error": cerr})
+                return
+            try:
+                existing = read_extra_clusters_from_secret()
+                remaining = [e for e in existing if e["name"] != cname]
+                if len(remaining) == len(existing):
+                    self._send_json(404, {"ok": False, "error": f"集群「{cname}」不存在"})
+                    return
+                write_extra_clusters_to_secret(remaining)
+                trigger_headlamp_reload()
+                gone = wait_for_headlamp_cluster(cname, expect_present=False, timeout_sec=20)
+                print(f"[CLUSTER-MGR] Removed cluster={cname} headlampSynced={gone}", flush=True)
+                self._send_json(200, {
+                    "ok": True,
+                    "removed": cname,
+                    "headlampSynced": gone,
+                    "clusters": list_clusters_snapshot(),
+                })
+            except Exception as e:
+                print(f"[CLUSTER-MGR] Remove error: {e}", flush=True)
+                self._send_json(500, {"ok": False, "error": f"移除集群失败：{e}"})
+
+        def log_message(self, *args):
+            pass
+
+
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+
+    if __name__ == "__main__":
+        print(f"[CLUSTER-MGR] Listening on :{LISTEN_PORT} (ns={HEADLAMP_NAMESPACE}, secret={EXTRA_SECRET_NAME})", flush=True)
+        ReusableThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), ClusterMgrHandler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubesight-cluster-mgr
+  namespace: headlamp
+  labels:
+    app: kubesight-cluster-mgr
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubesight-cluster-mgr
+  template:
+    metadata:
+      labels:
+        app: kubesight-cluster-mgr
+    spec:
+      serviceAccountName: kubesight-cluster-mgr
+      containers:
+        - name: cluster-mgr
+          image: python:3.11-slim
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/cluster_mgr.py"]
+          ports:
+            - name: http
+              containerPort: 8086
+          env:
+            - name: LISTEN_PORT
+              value: "8086"
+            - name: HEADLAMP_NAMESPACE
+              value: "headlamp"
+            - name: EXTRA_SECRET_NAME
+              value: "headlamp-extra-clusters"
+            - name: HEADLAMP_DEPLOY_NAME
+              value: "headlamp"
+            - name: DEFAULT_REMOTE_WRITE_URL
+              value: "http://host.k3d.internal:30909/api/v1/write"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8086
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8086
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: code
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: kubesight-cluster-mgr-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubesight-cluster-mgr
+  namespace: headlamp
+spec:
+  selector:
+    app: kubesight-cluster-mgr
+  ports:
+    - name: http
+      port: 8086
+      targetPort: 8086

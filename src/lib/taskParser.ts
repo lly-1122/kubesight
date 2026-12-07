@@ -169,6 +169,23 @@ export function extractResourceTarget(
   if (toolName.includes('__NS__')) {
     return `子智能体: ${toolName.split('__NS__').pop()?.replace(/_/g, '-')}`;
   }
+  if (toolName.startsWith('prometheus_') && typeof args.query === 'string' && args.query.trim()) {
+    const q = args.query.replace(/\s+/g, ' ').trim();
+    const nsMatch = q.match(/namespace\s*=~?\s*"([^"]+)"/);
+    const clusterMatch = q.match(/cluster\s*=\s*"([^"]+)"/);
+    const scopeParts = [clusterMatch?.[1], nsMatch?.[1]].filter(Boolean);
+    const scopePrefix = scopeParts.length > 0 ? `${scopeParts.join('/')} · ` : '';
+    if (q.includes('container_cpu_cfs_throttled')) return `${scopePrefix}CPU 限流率`;
+    if (q.includes('container_cpu_usage_seconds_total')) return `${scopePrefix}Pod CPU 用量`;
+    if (q.includes('container_memory_working_set_bytes') && q.includes('resource_limits')) {
+      return `${scopePrefix}内存占 Limit 比例`;
+    }
+    if (q.includes('container_memory_working_set_bytes')) return `${scopePrefix}Pod 内存占用`;
+    if (q.includes('kube_pod_container_status_restarts_total')) return `${scopePrefix}容器重启次数`;
+    if (q.includes('node_cpu_seconds_total')) return `${scopePrefix}节点 CPU 利用率`;
+    if (q.includes('node_memory_MemAvailable_bytes')) return `${scopePrefix}节点内存水位`;
+    return q.length > 52 ? `${q.slice(0, 52)}…` : q;
+  }
   return null;
 }
 

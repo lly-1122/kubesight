@@ -144,3 +144,56 @@ export function computeTooltipLeftPx(params: {
   const flippedLeft = anchorX - gap - tooltipWidth;
   return Math.max(minLeft, Math.min(maxLeft, flippedLeft));
 }
+
+export interface TimestampedValue {
+  ts: number;
+  value: number;
+}
+
+/**
+ * Finds the point in a sorted timestamped array matching `targetTs` within `toleranceMs`.
+ * Returns null if the series has no sample near `targetTs` (prevents frozen/stray dots on sparse topk series).
+ */
+export function findPointNearTimestamp<T extends TimestampedValue>(
+  points: T[],
+  targetTs: number,
+  toleranceMs: number,
+): T | null {
+  if (points.length === 0) return null;
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].ts < targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = points[lo];
+  let bestDiff = Math.abs(best.ts - targetTs);
+  if (lo > 0) {
+    const prev = points[lo - 1];
+    const diff = Math.abs(prev.ts - targetTs);
+    if (diff < bestDiff) {
+      best = prev;
+      bestDiff = diff;
+    }
+  }
+  return bestDiff <= toleranceMs ? best : null;
+}
+
+/**
+ * Snaps a raw cursor timestamp to the nearest actual timestamp present in a unified sorted grid.
+ */
+export function snapTimestampToGrid(grid: number[], targetTs: number): number | null {
+  if (grid.length === 0) return null;
+  let lo = 0;
+  let hi = grid.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (grid[mid] < targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(grid[lo - 1] - targetTs) < Math.abs(grid[lo] - targetTs)) {
+    return grid[lo - 1];
+  }
+  return grid[lo];
+}

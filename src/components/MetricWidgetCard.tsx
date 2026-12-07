@@ -472,6 +472,7 @@ function MetricTimeSeriesCanvas({
  * ========================================================================== */
 interface MetricWidgetCardProps {
   widget: MetricWidgetDefinition;
+  clusterId?: string;
   namespace: string;
   selectedNodeName: string;
   nodes: NodeTelemetryItem[];
@@ -489,6 +490,7 @@ interface MetricWidgetCardProps {
 
 export function MetricWidgetCard({
   widget,
+  clusterId = 'main',
   namespace,
   selectedNodeName,
   nodes,
@@ -537,6 +539,7 @@ export function MetricWidgetCard({
       scope: widget.scope,
       selectedNode: selectedNodeObj,
       zeroWhenEmpty: widget.zeroWhenEmpty,
+      clusterId,
       signal: controller.signal,
     }).then((res) => {
       if (!controller.signal.aborted) {
@@ -551,6 +554,7 @@ export function MetricWidgetCard({
     widget.viz,
     widget.scope,
     widget.zeroWhenEmpty,
+    clusterId,
     namespace,
     selectedNodeObj,
     timeWindow,

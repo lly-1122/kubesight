@@ -14,6 +14,7 @@ import {
   Lock,
   MoreHorizontal,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -32,6 +33,7 @@ import {
   SYSTEM_NOISE_ALERTS,
   getAgentProfile,
 } from '@/config/brand';
+import { DEFAULT_CLUSTER_ID, type ClusterInfo } from '@/lib/clusterRegistry';
 import {
   BUILTIN_WIDGET_CATALOG,
   DASHBOARD_GRID_MARGIN_Y,
@@ -83,6 +85,10 @@ import { NodeComparisonCard } from './NodeComparisonCard';
 import { WidgetLibraryDrawer } from './WidgetLibraryDrawer';
 
 interface OverviewPageProps {
+  clusterId?: string;
+  clusters?: ClusterInfo[];
+  onChangeCluster?: (clusterId: string) => void;
+  onOpenClusterOnboarding?: (tab?: 'list' | 'add') => void;
   agents: AgentResponse[];
   sessions: Session[];
   telemetry: ClusterTelemetry;
@@ -102,6 +108,7 @@ interface OverviewPageProps {
   onGoToApprovals: () => void;
   onOpenHeadlamp: (path?: string) => void;
   onOpenFaultDrill: () => void;
+  onOpenCommandCenter?: () => void;
 }
 
 function formatSyncAge(fetchedAt: number, nowMs: number): string {
@@ -162,6 +169,10 @@ function buildCompactSmLayout(items: DashboardGridItem[]): DashboardGridItem[] {
 }
 
 export function OverviewPage({
+  clusterId = DEFAULT_CLUSTER_ID,
+  clusters = [],
+  onChangeCluster,
+  onOpenClusterOnboarding,
   agents,
   sessions,
   telemetry,
@@ -180,6 +191,7 @@ export function OverviewPage({
   onOpenSession,
   onGoToApprovals,
   onOpenHeadlamp,
+  onOpenCommandCenter,
 }: OverviewPageProps) {
   const [showSystemNoise, setShowSystemNoise] = useState(false);
   const [feedTab, setFeedTab] = useState<'alerts' | 'history'>('alerts');
@@ -188,7 +200,15 @@ export function OverviewPage({
   // Custom Dashboard state (versioned localStorage persistence)
   const [dashConfig, setDashConfig] = useState<DashboardStorageV1>(() => loadDashboardConfig());
   const [editMode, setEditMode] = useState(false);
-  const [namespaceFilter, setNamespaceFilter] = useState<string>('ALL');
+  const [nsFilterState, setNsFilterState] = useState<{ cluster: string; ns: string }>({
+    cluster: clusterId,
+    ns: 'ALL',
+  });
+  const namespaceFilter = nsFilterState.cluster === clusterId ? nsFilterState.ns : 'ALL';
+  const setNamespaceFilter = useCallback(
+    (next: string) => setNsFilterState({ cluster: clusterId, ns: next }),
+    [clusterId],
+  );
   const [nodeMenuOpen, setNodeMenuOpen] = useState(false);
   const [nodeSearch, setNodeSearch] = useState('');
   const nodeMenuRef = useRef<HTMLDivElement>(null);
@@ -1799,6 +1819,45 @@ export function OverviewPage({
               </button>
             )}
 
+            {/* Global Cluster Switcher + Onboard Trigger */}
+            {clusters.length > 1 && onChangeCluster && (
+              <select
+                aria-label="切换监控集群"
+                value={clusterId}
+                onChange={(e) => onChangeCluster(e.target.value)}
+                className="h-8 rounded-lg border border-chart-1/50 bg-info-soft px-2.5 font-mono text-[12px] font-medium text-info-ink transition-colors hover:border-chart-1 focus:border-chart-1 focus:outline-none"
+              >
+                {clusters.map((c) => (
+                  <option key={c.id} value={c.id} className="bg-surface text-ink">
+                    集群: {c.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            {onOpenClusterOnboarding && (
+              <button
+                type="button"
+                onClick={() => onOpenClusterOnboarding('add')}
+                title="接入新的 Kubernetes 集群或管理已有集群"
+                className="ks-tap inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-well px-2.5 text-[12px] font-medium text-ink-2 transition-colors hover:border-line-strong hover:bg-surface hover:text-ink"
+              >
+                <Plus className="h-3.5 w-3.5 text-chart-1" />
+                <span className="hidden xl:inline">接入集群</span>
+              </button>
+            )}
+
+            {onOpenCommandCenter && (
+              <button
+                type="button"
+                onClick={onOpenCommandCenter}
+                title="打开全屏监控指挥中心大屏"
+                className="ks-tap inline-flex h-8 items-center gap-1.5 rounded-lg border border-info-line bg-info-soft px-2.5 text-[12px] font-medium text-info-ink transition-opacity hover:opacity-90"
+              >
+                <Radio className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden xl:inline">指挥大屏</span>
+              </button>
+            )}
+
             {/* Global Searchable Node Filter */}
             <div ref={nodeMenuRef} className="relative">
               <button
@@ -2252,6 +2311,7 @@ export function OverviewPage({
                     <div key={id} className="h-full w-full">
                       <MetricWidgetCard
                         widget={metricDef}
+                        clusterId={clusterId}
                         namespace={namespaceFilter}
                         selectedNodeName={nodeFilter}
                         nodes={telemetry.nodes}

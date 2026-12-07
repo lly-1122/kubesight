@@ -153,8 +153,8 @@ data:
     class RateLimiter:
         """
         Dual-dimension brute-force defense:
-        - Primary key `pair:<ip>|<username>`: 5 fails -> 5m, 10 -> 30m, 15 -> 60m.
-          Isolates lockouts per (IP, username) so 5 failed attempts on a bogus username
+        - Primary key `pair:<ip>|<username>`: 3 fails -> 5m, 6 -> 30m, 10 -> 60m.
+          Isolates lockouts per (IP, username) so 3 failed attempts on a bogus username
           NEVER lock out legitimate accounts behind the same NAT/office IP.
         - Secondary anti-spray guard `ip:<ip>`: high threshold (25 fails / 15m -> 5m)
           to stop distributed username enumeration from a single IP.
@@ -206,11 +206,11 @@ data:
                 p_entry["fails"] = [ts for ts in p_entry["fails"] if ts >= now - self.window_seconds]
                 p_entry["fails"].append(now)
                 p_count = len(p_entry["fails"])
-                if p_count >= 15:
+                if p_count >= 10:
                     p_lock = 3600
-                elif p_count >= 10:
+                elif p_count >= 6:
                     p_lock = 1800
-                elif p_count >= 5:
+                elif p_count >= 3:
                     p_lock = 300
                 else:
                     p_lock = 0
@@ -477,6 +477,9 @@ data:
                 return
 
             def _client_ip(self) -> str:
+                cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+                if cf_ip:
+                    return cf_ip
                 xff = self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP") or ""
                 if xff:
                     return xff.split(",")[0].strip()

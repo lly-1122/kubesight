@@ -19,6 +19,7 @@ import {
 } from '@/lib/logTools';
 
 interface PodLogsDrawerTabProps {
+  clusterId?: string;
   namespace: string;
   podName: string;
   containers: string[];
@@ -26,6 +27,7 @@ interface PodLogsDrawerTabProps {
 }
 
 export function PodLogsDrawerTab({
+  clusterId = 'main',
   namespace,
   podName,
   containers,
@@ -50,7 +52,7 @@ export function PodLogsDrawerTab({
   const activeAbortRef = useRef<AbortController | null>(null);
 
   const activeContainer = selectedContainer || containers[0] || '';
-  const queryKey = `${namespace}/${podName}/${activeContainer}/${tailLines}/${previous ? 'prev' : 'cur'}`;
+  const queryKey = `${clusterId}/${namespace}/${podName}/${activeContainer}/${tailLines}/${previous ? 'prev' : 'cur'}`;
   const loading = loadedKey !== queryKey;
 
   const fetchLogsNow = useCallback(
@@ -59,7 +61,7 @@ export function PodLogsDrawerTab({
       const ctrl = new AbortController();
       activeAbortRef.current = ctrl;
       const reqId = ++reqIdRef.current;
-      const curKey = `${namespace}/${podName}/${activeContainer}/${tailLines}/${previous ? 'prev' : 'cur'}`;
+      const curKey = `${clusterId}/${namespace}/${podName}/${activeContainer}/${tailLines}/${previous ? 'prev' : 'cur'}`;
       if (silent) {
         setRefreshing(true);
       }
@@ -71,6 +73,7 @@ export function PodLogsDrawerTab({
           tailLines,
           previous,
           ctrl.signal,
+          clusterId,
         );
         if (ctrl.signal.aborted || reqIdRef.current !== reqId) return;
         setError(null);
@@ -88,7 +91,7 @@ export function PodLogsDrawerTab({
         }
       }
     },
-    [namespace, podName, activeContainer, tailLines, previous],
+    [clusterId, namespace, podName, activeContainer, tailLines, previous],
   );
 
   // Initial / parameter-change load
@@ -97,7 +100,7 @@ export function PodLogsDrawerTab({
     const ctrl = new AbortController();
     activeAbortRef.current = ctrl;
     const reqId = ++reqIdRef.current;
-    const curKey = `${namespace}/${podName}/${activeContainer}/${tailLines}/${previous ? 'prev' : 'cur'}`;
+    const curKey = `${clusterId}/${namespace}/${podName}/${activeContainer}/${tailLines}/${previous ? 'prev' : 'cur'}`;
     void fetchPodLogs(
       namespace,
       podName,
@@ -105,6 +108,7 @@ export function PodLogsDrawerTab({
       tailLines,
       previous,
       ctrl.signal,
+      clusterId,
     )
       .then((text) => {
         if (ctrl.signal.aborted || reqIdRef.current !== reqId) return;
@@ -122,7 +126,7 @@ export function PodLogsDrawerTab({
     return () => {
       ctrl.abort();
     };
-  }, [namespace, podName, activeContainer, tailLines, previous]);
+  }, [clusterId, namespace, podName, activeContainer, tailLines, previous]);
 
   // Auto-tail polling every 3s (disabled automatically in --previous mode)
   useEffect(() => {

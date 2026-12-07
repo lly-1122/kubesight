@@ -11,7 +11,9 @@ metadata:
   namespace: kagent
 data:
   dispatcher.py: |
-    import collections, datetime, glob, gzip, hmac, json, os, re, ssl, threading, time, urllib.request, urllib.parse, uuid
+    import base64, collections, datetime, glob, gzip, hashlib, hmac, html as html_lib, ipaddress, json, os, re, smtplib, socket, ssl, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+    from email.header import Header
+    from email.mime.text import MIMEText
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     KAGENT_A2A_URL = os.getenv("KAGENT_A2A_URL", "http://kagent-controller.kagent.svc.cluster.local:8083/api/a2a/kagent/auto-ops-agent/")
@@ -31,6 +33,8 @@ data:
     ALERT_RATE_LIMIT_PER_MIN = int(os.getenv("ALERT_RATE_LIMIT_PER_MIN", "20"))
     DRILL_RATE_LIMIT_PER_MIN = int(os.getenv("DRILL_RATE_LIMIT_PER_MIN", "10"))
     SUPPORTED_DRILL_ACTIONS = {"bad_image", "crash_loop", "reset"}
+    ALERTMANAGER_URL = os.getenv("ALERTMANAGER_URL", "http://kube-prom-kube-prometheus-alertmanager.monitoring.svc.cluster.local:9093").strip().rstrip("/")
+    PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://kube-prom-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090").strip().rstrip("/")
 
     K8S_API = "https://kubernetes.default.svc.cluster.local"
     SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -38,6 +42,7 @@ data:
     DRILL_NS = os.getenv("DRILL_NAMESPACE", "biz-test")
     DRILL_DEPLOY = os.getenv("DRILL_DEPLOYMENT", "demo-biz")
     EVENTS_ARCHIVE_DIR = os.getenv("EVENTS_ARCHIVE_DIR", "/opt/kubesight-events")
+    ALERT_STATE_DIR = os.getenv("ALERT_STATE_DIR", os.path.join(EVENTS_ARCHIVE_DIR, "kubesight-alert-state"))
     EVENTS_ARCHIVE_INTERVAL_SECONDS = int(os.getenv("EVENTS_ARCHIVE_INTERVAL_SECONDS", "120"))
     EVENTS_ARCHIVE_RETENTION_DAYS = int(os.getenv("EVENTS_ARCHIVE_RETENTION_DAYS", "30"))
     EVENTS_ARCHIVE_MAX_RECORDS = int(os.getenv("EVENTS_ARCHIVE_MAX_RECORDS", "300"))
@@ -53,6 +58,9 @@ data:
     drill_rate_buckets = {}
     events_archive_lock = threading.Lock()
     events_archive_seen = {}
+    state_lock = threading.Lock()
+    rules_cache_lock = threading.Lock()
+    rules_expr_cache = {"at": 0.0, "map": {}}
 
     _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
     _K8S_IDENT_RE = re.compile(r"[^a-zA-Z0-9._-]")
@@ -645,6 +653,838 @@ data:
         return out[:limit]
 
 
+    # =========================================================================
+    # Alertmanager v2 Proxy, Claim/Ack Timeline & Multi-Channel Alert Routing
+    # =========================================================================
+    SUPPORTED_CHANNEL_TYPES = {"dingtalk", "wecom", "feishu", "email", "telegram", "webhook"}
+    BUILTIN_TEMPLATES = [
+        {
+            "id": "tpl-dingtalk-card",
+            "name": "钉钉 ActionCard 告警",
+            "channelType": "dingtalk",
+            "format": "ActionCard",
+            "title": "【{{severity_cn}}·{{status_cn}}】{{alertname}}",
+            "body": (
+                "### {{status_emoji}} {{alertname}}（{{status_cn}}）\n\n"
+                "- **级别**: {{severity_cn}}\n"
+                "- **集群**: {{cluster}}\n"
+                "- **命名空间**: {{namespace}}\n"
+                "- **对象 / Pod**: {{pod}}\n"
+                "- **触发时间**: {{starts_at}}\n"
+                "- **摘要**: {{summary}}\n"
+                "- **详情**: {{description}}\n"
+            ),
+            "builtin": True,
+            "enabled": True,
+        },
+        {
+            "id": "tpl-wecom-md",
+            "name": "企业微信 Markdown 告警",
+            "channelType": "wecom",
+            "format": "Markdown",
+            "title": "【{{severity_cn}}·{{status_cn}}】{{alertname}}",
+            "body": (
+                "## {{status_emoji}} KubeSight {{status_cn}}：{{alertname}}\n"
+                "> 级别：<font color=\"warning\">{{severity_cn}}</font>\n"
+                "> 集群：`{{cluster}}`\n"
+                "> 范围：`{{namespace}} / {{pod}}`\n"
+                "> 时间：{{starts_at}}\n"
+                "> 摘要：{{summary}}\n"
+                "> [进入 KubeSight 告警中心]({{url}})"
+            ),
+            "builtin": True,
+            "enabled": True,
+        },
+        {
+            "id": "tpl-feishu-card",
+            "name": "飞书交互卡片告警",
+            "channelType": "feishu",
+            "format": "交互卡片",
+            "title": "【{{severity_cn}}·{{status_cn}}】{{alertname}}",
+            "body": (
+                "**集群**：{{cluster}}\n"
+                "**级别**：{{severity_cn}}\n"
+                "**范围**：{{namespace}} / {{pod}}\n"
+                "**时间**：{{starts_at}}\n"
+                "**摘要**：{{summary}}\n"
+                "**详情**：{{description}}"
+            ),
+            "builtin": True,
+            "enabled": True,
+        },
+        {
+            "id": "tpl-email-html",
+            "name": "邮件 HTML 告警",
+            "channelType": "email",
+            "format": "HTML",
+            "title": "【KubeSight {{severity_cn}}·{{status_cn}}】{{alertname}} ({{cluster}}/{{namespace}})",
+            "body": (
+                "规则：{{alertname}}\n"
+                "状态：{{status_cn}} · 级别：{{severity_cn}}\n"
+                "集群：{{cluster}} · 范围：{{namespace}} / {{pod}}\n"
+                "时间：{{starts_at}}\n"
+                "摘要：{{summary}}\n"
+                "详情：{{description}}"
+            ),
+            "builtin": True,
+            "enabled": True,
+        },
+        {
+            "id": "tpl-generic-card",
+            "name": "Telegram / 通用告警卡片",
+            "channelType": "telegram",
+            "format": "文本卡片",
+            "title": "【{{severity_cn}}·{{status_cn}}】{{alertname}}",
+            "body": (
+                "{{status_emoji}} KubeSight {{status_cn}} · {{alertname}}\n"
+                "级别: {{severity_cn}} | 集群: {{cluster}}\n"
+                "范围: {{namespace}} / {{pod}}\n"
+                "时间: {{starts_at}}\n"
+                "摘要: {{summary}}\n"
+                "入口: {{url}}"
+            ),
+            "builtin": True,
+            "enabled": True,
+        },
+    ]
+
+    _SEV_CN = {"critical": "严重", "warning": "警告", "info": "提示"}
+
+    def _state_path(filename):
+        return os.path.join(ALERT_STATE_DIR, filename)
+
+    def _read_state_json(filename, default):
+        path = _state_path(filename)
+        if not os.path.exists(path):
+            return default
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"[DISPATCHER] read state {filename} warn: {e}", flush=True)
+            return default
+
+    def _write_state_json(filename, obj, mode=0o600):
+        os.makedirs(ALERT_STATE_DIR, exist_ok=True)
+        path = _state_path(filename)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, mode)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+
+    def _check_csrf(headers):
+        return (headers.get("X-KubeSight-Auth") or "").strip() == "1"
+
+    def _is_forbidden_host(host):
+        h = (host or "").strip().lower().strip("[]")
+        if not h:
+            return True
+        if h in ("localhost", "ip6-localhost", "metadata.google.internal", "kubernetes", "kubernetes.default", "kubernetes.default.svc", "kubernetes.default.svc.cluster.local"):
+            return True
+        if h.endswith(".svc") or h.endswith(".svc.cluster.local") or h.endswith(".local"):
+            return True
+        try:
+            ip = ipaddress.ip_address(h)
+            if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+                return True
+        except ValueError:
+            pass
+        return False
+
+    def _validate_webhook_url(raw_url):
+        u = str(raw_url or "").strip()
+        if not u or len(u) > 2048:
+            return None, "Webhook 地址不能为空且不超过 2048 字符"
+        parsed = urllib.parse.urlsplit(u)
+        if parsed.scheme not in ("http", "https"):
+            return None, "Webhook 地址仅支持 http:// 或 https://"
+        host = parsed.hostname or ""
+        if _is_forbidden_host(host):
+            return None, f"安全策略禁止指向本机或集群内部敏感地址 ({host})"
+        return u, None
+
+    def _mask_secret(val):
+        s = str(val or "").strip()
+        if not s:
+            return ""
+        if len(s) <= 8:
+            return "****"
+        return s[:4] + "****" + s[-4:]
+
+    def _mask_url(raw_url):
+        u = str(raw_url or "").strip()
+        if not u:
+            return ""
+        parsed = urllib.parse.urlsplit(u)
+        qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        masked_qs = []
+        for k, v in qs:
+            if any(tok in k.lower() for tok in ("token", "key", "secret", "sign", "pass")):
+                masked_qs.append((k, _mask_secret(v)))
+            else:
+                masked_qs.append((k, v))
+        path = parsed.path
+        if "/hook/" in path or "/bot" in path:
+            parts = path.split("/")
+            if len(parts) > 2 and len(parts[-1]) > 8:
+                parts[-1] = _mask_secret(parts[-1])
+            path = "/".join(parts)
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, urllib.parse.urlencode(masked_qs), ""))
+
+    def _sanitize_channel_for_client(ch):
+        cfg = dict(ch.get("config") or {})
+        safe_cfg = {}
+        if ch.get("type") in ("dingtalk", "wecom", "feishu", "webhook"):
+            safe_cfg["webhookUrlPreview"] = _mask_url(cfg.get("webhookUrl", ""))
+            safe_cfg["hasWebhookUrl"] = bool(cfg.get("webhookUrl"))
+            safe_cfg["hasSecret"] = bool(cfg.get("secret"))
+            if ch.get("type") == "webhook":
+                safe_cfg["hasAuthToken"] = bool(cfg.get("authToken"))
+                safe_cfg["headerName"] = str(cfg.get("headerName") or "")
+        elif ch.get("type") == "email":
+            safe_cfg["smtpHost"] = str(cfg.get("smtpHost") or "")
+            safe_cfg["smtpPort"] = int(cfg.get("smtpPort") or 465)
+            safe_cfg["useTls"] = bool(cfg.get("useTls", True))
+            safe_cfg["username"] = str(cfg.get("username") or "")
+            safe_cfg["hasPassword"] = bool(cfg.get("password"))
+            safe_cfg["fromAddr"] = str(cfg.get("fromAddr") or "")
+            safe_cfg["toAddrs"] = list(cfg.get("toAddrs") or [])
+        elif ch.get("type") == "telegram":
+            safe_cfg["chatId"] = str(cfg.get("chatId") or "")
+            safe_cfg["hasBotToken"] = bool(cfg.get("botToken"))
+            safe_cfg["proxyUrl"] = _mask_url(cfg.get("proxyUrl", ""))
+            safe_cfg["apiBase"] = str(cfg.get("apiBase") or "")
+        return {
+            "id": ch.get("id", ""),
+            "name": ch.get("name", ""),
+            "type": ch.get("type", "webhook"),
+            "enabled": bool(ch.get("enabled", True)),
+            "severities": list(ch.get("severities") or ["critical", "warning"]),
+            "clusterFilter": str(ch.get("clusterFilter") or ""),
+            "namespaceFilter": str(ch.get("namespaceFilter") or ""),
+            "notifyResolved": bool(ch.get("notifyResolved", True)),
+            "templateId": str(ch.get("templateId") or _default_template_for_type(ch.get("type"))),
+            "config": safe_cfg,
+            "createdAt": int(ch.get("createdAt") or 0),
+            "updatedAt": int(ch.get("updatedAt") or 0),
+            "lastTestAt": ch.get("lastTestAt"),
+            "lastTestOk": ch.get("lastTestOk"),
+            "lastTestMessage": ch.get("lastTestMessage") or "",
+        }
+
+    def _default_template_for_type(ch_type):
+        return {
+            "dingtalk": "tpl-dingtalk-card",
+            "wecom": "tpl-wecom-md",
+            "feishu": "tpl-feishu-card",
+            "email": "tpl-email-html",
+            "telegram": "tpl-generic-card",
+            "webhook": "tpl-generic-card",
+        }.get(ch_type, "tpl-generic-card")
+
+    def _load_channels():
+        with state_lock:
+            items = _read_state_json("channels.json", [])
+            return items if isinstance(items, list) else []
+
+    def _save_channels(items):
+        with state_lock:
+            _write_state_json("channels.json", items, mode=0o600)
+
+    def _load_templates():
+        with state_lock:
+            custom = _read_state_json("templates.json", [])
+        if not isinstance(custom, list):
+            custom = []
+        custom_by_id = {str(t.get("id")): t for t in custom if isinstance(t, dict) and t.get("id")}
+        merged = []
+        for bt in BUILTIN_TEMPLATES:
+            if bt["id"] in custom_by_id:
+                ov = dict(bt)
+                ov.update({k: v for k, v in custom_by_id.pop(bt["id"]).items() if k in ("name", "title", "body", "enabled", "format")})
+                merged.append(ov)
+            else:
+                merged.append(dict(bt))
+        for t in custom_by_id.values():
+            t_copy = dict(t)
+            t_copy["builtin"] = False
+            merged.append(t_copy)
+        return merged
+
+    def _save_custom_templates(custom_list):
+        with state_lock:
+            _write_state_json("templates.json", custom_list, mode=0o600)
+
+    def _append_delivery_log(entry):
+        with state_lock:
+            logs = _read_state_json("delivery-logs.json", [])
+            if not isinstance(logs, list):
+                logs = []
+            logs.insert(0, entry)
+            _write_state_json("delivery-logs.json", logs[:150], mode=0o600)
+
+    def _load_delivery_logs(limit=60):
+        with state_lock:
+            logs = _read_state_json("delivery-logs.json", [])
+        if not isinstance(logs, list):
+            return []
+        return logs[:limit]
+
+    def _load_alert_ops():
+        with state_lock:
+            ops = _read_state_json("alert-ops.json", {})
+        return ops if isinstance(ops, dict) else {}
+
+    def _mutate_alert_op(fp, action, operator, note=""):
+        fp = _sanitize_text(fp, 128, collapse_newlines=True)
+        if not fp:
+            raise ValueError("fingerprint 不能为空")
+        operator = _sanitize_text(operator, 64, collapse_newlines=True) or "admin"
+        note = _sanitize_text(note, 240, collapse_newlines=True)
+        now = int(time.time())
+        with state_lock:
+            ops = _read_state_json("alert-ops.json", {})
+            if not isinstance(ops, dict):
+                ops = {}
+            rec = ops.get(fp) or {"timeline": []}
+            if not isinstance(rec.get("timeline"), list):
+                rec["timeline"] = []
+            if action == "claim":
+                rec["claimedBy"] = operator
+                rec["claimedAt"] = now
+                rec["timeline"].insert(0, {"at": now, "type": "claim", "actor": operator, "detail": note or f"{operator} 认领了该告警"})
+            elif action == "unclaim":
+                rec["claimedBy"] = ""
+                rec["claimedAt"] = None
+                rec["timeline"].insert(0, {"at": now, "type": "unclaim", "actor": operator, "detail": note or f"{operator} 取消了认领"})
+            elif action == "ack":
+                rec["ackedBy"] = operator
+                rec["ackedAt"] = now
+                if not rec.get("claimedBy"):
+                    rec["claimedBy"] = operator
+                    rec["claimedAt"] = now
+                rec["timeline"].insert(0, {"at": now, "type": "ack", "actor": operator, "detail": note or f"{operator} 确认了该告警"})
+            elif action == "silenced":
+                rec["timeline"].insert(0, {"at": now, "type": "silenced", "actor": operator, "detail": note or f"{operator} 创建了静默规则"})
+            elif action == "note":
+                rec["timeline"].insert(0, {"at": now, "type": "note", "actor": operator, "detail": note or "添加备注"})
+            else:
+                raise ValueError("不支持的操作类型: " + str(action))
+            rec["timeline"] = rec["timeline"][:40]
+            rec["updatedAt"] = now
+            ops[fp] = rec
+            if len(ops) > 500:
+                sorted_keys = sorted(ops.keys(), key=lambda k: int((ops[k] or {}).get("updatedAt") or 0), reverse=True)
+                ops = {k: ops[k] for k in sorted_keys[:500]}
+            _write_state_json("alert-ops.json", ops, mode=0o600)
+            return rec
+
+    def _render_template_str(tpl_str, ctx):
+        out = str(tpl_str or "")
+        for k, v in ctx.items():
+            out = out.replace("{{" + k + "}}", str(v))
+        return out
+
+    def _build_alert_context(alert_info):
+        sev = _sanitize_severity(alert_info.get("severity"))
+        status = str(alert_info.get("status") or "firing").lower()
+        is_resolved = status == "resolved"
+        is_test = status == "test"
+        status_cn = "测试验证" if is_test else ("已恢复" if is_resolved else "告警中")
+        status_emoji = "🧪" if is_test else ("✅" if is_resolved else "🚨")
+        starts_at = str(alert_info.get("startsAt") or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return {
+            "status": status,
+            "status_cn": status_cn,
+            "status_emoji": status_emoji,
+            "severity": sev,
+            "severity_cn": _SEV_CN.get(sev, "警告"),
+            "alertname": str(alert_info.get("alertname") or "UnknownAlert"),
+            "cluster": str(alert_info.get("cluster") or "main"),
+            "namespace": str(alert_info.get("namespace") or "-"),
+            "pod": str(alert_info.get("pod") or "-"),
+            "summary": str(alert_info.get("summary") or "无摘要"),
+            "description": str(alert_info.get("description") or alert_info.get("summary") or "无详情"),
+            "starts_at": starts_at,
+            "url": KUBESIGHT_URL + "/#/alerts",
+        }
+
+    def _find_template(template_id, ch_type):
+        templates = _load_templates()
+        for t in templates:
+            if t.get("id") == template_id:
+                return t
+        default_id = _default_template_for_type(ch_type)
+        for t in templates:
+            if t.get("id") == default_id:
+                return t
+        return BUILTIN_TEMPLATES[-1]
+
+    def _post_json(url, payload, headers=None, timeout=12):
+        hdrs = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "User-Agent": "KubeSight-AlertDispatcher/1.3",
+        }
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode("utf-8", "replace")
+            return r.status, body
+
+    def _deliver_channel(ch, alert_info):
+        t0 = time.time()
+        ch_type = ch.get("type")
+        cfg = ch.get("config") or {}
+        ctx = _build_alert_context(alert_info)
+        tpl = _find_template(ch.get("templateId"), ch_type)
+        title = _render_template_str(tpl.get("title"), ctx)
+        body_text = _render_template_str(tpl.get("body"), ctx)
+        ok = False
+        detail = ""
+        try:
+            if ch_type == "dingtalk":
+                url = str(cfg.get("webhookUrl") or "").strip()
+                url, err = _validate_webhook_url(url)
+                if err:
+                    raise ValueError(err)
+                secret = str(cfg.get("secret") or "").strip()
+                if secret:
+                    ts = str(int(round(time.time() * 1000)))
+                    str_to_sign = f"{ts}\n{secret}".encode("utf-8")
+                    sign = urllib.parse.quote_plus(base64.b64encode(hmac.new(secret.encode("utf-8"), str_to_sign, digestmod=hashlib.sha256).digest()))
+                    sep = "&" if "?" in url else "?"
+                    url = f"{url}{sep}timestamp={ts}&sign={sign}"
+                fmt = str(tpl.get("format") or "ActionCard")
+                if fmt == "Markdown":
+                    payload = {"msgtype": "markdown", "markdown": {"title": title, "text": body_text}}
+                else:
+                    payload = {
+                        "msgtype": "actionCard",
+                        "actionCard": {
+                            "title": title,
+                            "text": body_text,
+                            "singleTitle": f"查看告警详情 · {ctx['status_cn']}",
+                            "singleURL": ctx["url"],
+                        },
+                    }
+                st, resp_body = _post_json(url, payload)
+                try:
+                    rj = json.loads(resp_body)
+                    if rj.get("errcode", 0) != 0:
+                        raise RuntimeError(f"钉钉返回 errcode={rj.get('errcode')}: {rj.get('errmsg')}")
+                except json.JSONDecodeError:
+                    pass
+                ok = 200 <= st < 300
+                detail = f"HTTP {st}"
+
+            elif ch_type == "wecom":
+                url, err = _validate_webhook_url(cfg.get("webhookUrl"))
+                if err:
+                    raise ValueError(err)
+                payload = {"msgtype": "markdown", "markdown": {"content": body_text}}
+                st, resp_body = _post_json(url, payload)
+                try:
+                    rj = json.loads(resp_body)
+                    if rj.get("errcode", 0) != 0:
+                        raise RuntimeError(f"企微返回 errcode={rj.get('errcode')}: {rj.get('errmsg')}")
+                except json.JSONDecodeError:
+                    pass
+                ok = 200 <= st < 300
+                detail = f"HTTP {st}"
+
+            elif ch_type == "feishu":
+                url, err = _validate_webhook_url(cfg.get("webhookUrl"))
+                if err:
+                    raise ValueError(err)
+                header_tpl = "green" if ctx["status"] == "resolved" else ("blue" if ctx["status"] == "test" else ("red" if ctx["severity"] == "critical" else "orange"))
+                payload = {
+                    "msg_type": "interactive",
+                    "card": {
+                        "config": {"wide_screen_mode": True},
+                        "header": {"title": {"tag": "plain_text", "content": title}, "template": header_tpl},
+                        "elements": [
+                            {"tag": "markdown", "content": body_text},
+                            {
+                                "tag": "action",
+                                "actions": [{
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": "打开 KubeSight 告警中心"},
+                                    "type": "primary",
+                                    "url": ctx["url"],
+                                }],
+                            },
+                        ],
+                    },
+                }
+                secret = str(cfg.get("secret") or "").strip()
+                if secret:
+                    ts = str(int(time.time()))
+                    str_to_sign = f"{ts}\n{secret}".encode("utf-8")
+                    payload["timestamp"] = ts
+                    payload["sign"] = base64.b64encode(hmac.new(str_to_sign, digestmod=hashlib.sha256).digest()).decode("utf-8")
+                st, resp_body = _post_json(url, payload)
+                try:
+                    rj = json.loads(resp_body)
+                    code = rj.get("code", rj.get("StatusCode", 0))
+                    if code not in (0, None):
+                        raise RuntimeError(f"飞书返回 code={code}: {rj.get('msg') or rj.get('StatusMessage')}")
+                except json.JSONDecodeError:
+                    pass
+                ok = 200 <= st < 300
+                detail = f"HTTP {st}"
+
+            elif ch_type == "email":
+                host = str(cfg.get("smtpHost") or "").strip()
+                port = int(cfg.get("smtpPort") or 465)
+                use_tls = bool(cfg.get("useTls", True))
+                username = str(cfg.get("username") or "").strip()
+                password = str(cfg.get("password") or "")
+                from_addr = str(cfg.get("fromAddr") or username).strip()
+                to_addrs = [str(a).strip() for a in (cfg.get("toAddrs") or []) if str(a).strip()]
+                if not host or not from_addr or not to_addrs:
+                    raise ValueError("SMTP 服务器、发件人与收件人不能为空")
+                if _is_forbidden_host(host):
+                    raise ValueError(f"安全策略禁止连接受限 SMTP 主机 ({host})")
+                badge_bg = "#10b981" if ctx["status"] == "resolved" else ("#2563eb" if ctx["status"] == "test" else ("#e11d48" if ctx["severity"] == "critical" else "#d97706"))
+                html_doc = (
+                    "<!doctype html><html><body style='margin:0;padding:24px;background:#f6f7f9;font-family:-apple-system,BlinkMacSystemFont,sans-serif;color:#0f131a;'>"
+                    "<div style='max-width:600px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;'>"
+                    "<div style='background:#111318;color:#fff;padding:14px 20px;font-size:13px;font-weight:600;'>KubeSight · 监控告警通知</div>"
+                    "<div style='padding:20px;'>"
+                    f"<h2 style='margin:0 0 10px;font-size:18px;'>{html_lib.escape(ctx['alertname'])}</h2>"
+                    f"<span style='display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;color:#fff;background:{badge_bg};'>{html_lib.escape(ctx['status_cn'])} · {html_lib.escape(ctx['severity_cn'])}</span>"
+                    "<table style='width:100%;border-collapse:collapse;margin-top:16px;font-size:13px;'>"
+                    f"<tr><td style='padding:8px 0;color:#5c6576;width:96px;border-bottom:1px solid #f1f5f9;'>集群</td><td style='padding:8px 0;border-bottom:1px solid #f1f5f9;'>{html_lib.escape(ctx['cluster'])}</td></tr>"
+                    f"<tr><td style='padding:8px 0;color:#5c6576;border-bottom:1px solid #f1f5f9;'>范围</td><td style='padding:8px 0;border-bottom:1px solid #f1f5f9;'>{html_lib.escape(ctx['namespace'])} / {html_lib.escape(ctx['pod'])}</td></tr>"
+                    f"<tr><td style='padding:8px 0;color:#5c6576;border-bottom:1px solid #f1f5f9;'>时间</td><td style='padding:8px 0;border-bottom:1px solid #f1f5f9;'>{html_lib.escape(ctx['starts_at'])}</td></tr>"
+                    f"<tr><td style='padding:8px 0;color:#5c6576;border-bottom:1px solid #f1f5f9;'>摘要</td><td style='padding:8px 0;border-bottom:1px solid #f1f5f9;'>{html_lib.escape(ctx['summary'])}</td></tr>"
+                    f"<tr><td style='padding:8px 0;color:#5c6576;'>详情</td><td style='padding:8px 0;'>{html_lib.escape(ctx['description'])}</td></tr>"
+                    "</table>"
+                    f"<div style='margin-top:18px;'><a href='{html_lib.escape(ctx['url'])}' style='display:inline-block;padding:10px 18px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600;'>查看并处理告警</a></div>"
+                    "</div></div></body></html>"
+                )
+                msg = MIMEText(html_doc, "html", "utf-8")
+                msg["Subject"] = Header(title, "utf-8")
+                msg["From"] = from_addr
+                msg["To"] = ", ".join(to_addrs)
+                if port == 465 and use_tls:
+                    with smtplib.SMTP_SSL(host, port, timeout=12) as srv:
+                        if username:
+                            srv.login(username, password)
+                        srv.sendmail(from_addr, to_addrs, msg.as_string())
+                else:
+                    with smtplib.SMTP(host, port, timeout=12) as srv:
+                        if use_tls:
+                            srv.starttls()
+                        if username:
+                            srv.login(username, password)
+                        srv.sendmail(from_addr, to_addrs, msg.as_string())
+                ok = True
+                detail = f"SMTP 已投递至 {len(to_addrs)} 位收件人"
+
+            elif ch_type == "telegram":
+                bot_token = str(cfg.get("botToken") or "").strip()
+                chat_id = str(cfg.get("chatId") or "").strip()
+                if not bot_token or not chat_id:
+                    raise ValueError("Telegram Bot Token 和 Chat ID 不能为空")
+                api_base = str(cfg.get("apiBase") or "https://api.telegram.org").strip().rstrip("/")
+                api_base, api_err = _validate_webhook_url(api_base)
+                if api_err:
+                    raise ValueError("Telegram API 地址无效: " + api_err)
+                proxy_url = str(cfg.get("proxyUrl") or "").strip()
+                if proxy_url:
+                    proxy_url, p_err = _validate_webhook_url(proxy_url)
+                    if p_err:
+                        raise ValueError("代理地址无效: " + p_err)
+                url = f"{api_base}/bot{bot_token}/sendMessage"
+                data = urllib.parse.urlencode({"chat_id": chat_id, "text": body_text}).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=data,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                        "Accept": "application/json",
+                        "User-Agent": "KubeSight-AlertDispatcher/1.3",
+                    },
+                    method="POST",
+                )
+                try:
+                    if proxy_url:
+                        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+                        resp_ctx = opener.open(req, timeout=15)
+                    else:
+                        resp_ctx = urllib.request.urlopen(req, timeout=15)
+                    with resp_ctx as r:
+                        st = r.status
+                        resp_body = r.read().decode("utf-8", "replace")
+                    try:
+                        rj = json.loads(resp_body)
+                        if rj.get("ok") is False:
+                            raise RuntimeError(f"Telegram 返回错误: {rj.get('description') or rj}")
+                    except json.JSONDecodeError:
+                        pass
+                except urllib.error.HTTPError as he:
+                    err_txt = he.read().decode("utf-8", "replace")[:200]
+                    raise RuntimeError(f"Telegram HTTP {he.code}: {err_txt}")
+                except Exception as te:
+                    if "timed out" in str(te).lower() and not proxy_url:
+                        raise RuntimeError("连接 api.telegram.org 超时（直连受限），请在该渠道中填写 HTTP 代理或 API 反代地址")
+                    raise
+                ok = 200 <= st < 300
+                detail = f"Telegram HTTP {st}" + (" (经代理)" if proxy_url else "")
+
+            elif ch_type == "webhook":
+                url, err = _validate_webhook_url(cfg.get("webhookUrl"))
+                if err:
+                    raise ValueError(err)
+                hdrs = {}
+                auth_tok = str(cfg.get("authToken") or "").strip()
+                hdr_name = str(cfg.get("headerName") or "").strip()
+                if auth_tok:
+                    if hdr_name:
+                        hdrs[hdr_name] = auth_tok
+                    else:
+                        hdrs["Authorization"] = f"Bearer {auth_tok}"
+                payload = {
+                    "source": "kubesight",
+                    "title": title,
+                    "content": body_text,
+                    "alert": ctx,
+                    "timestamp": int(time.time()),
+                }
+                st, _ = _post_json(url, payload, headers=hdrs)
+                ok = 200 <= st < 300
+                detail = f"HTTP {st}"
+            else:
+                raise ValueError(f"不支持的渠道类型: {ch_type}")
+        except Exception as e:
+            ok = False
+            detail = f"{type(e).__name__}: {e}"[:260]
+
+        latency_ms = int((time.time() - t0) * 1000)
+        log_entry = {
+            "id": str(uuid.uuid4())[:12],
+            "timestamp": int(time.time()),
+            "channelId": ch.get("id", ""),
+            "channelName": ch.get("name", ""),
+            "channelType": ch_type,
+            "alertname": ctx["alertname"],
+            "severity": ctx["severity"],
+            "cluster": ctx["cluster"],
+            "status": ctx["status"],
+            "ok": ok,
+            "latencyMs": latency_ms,
+            "detail": detail,
+        }
+        _append_delivery_log(log_entry)
+        return ok, detail, latency_ms
+
+    def _channel_matches_alert(ch, alert_info):
+        if not ch.get("enabled", True):
+            return False
+        status = str(alert_info.get("status") or "firing").lower()
+        if status == "resolved" and not ch.get("notifyResolved", True):
+            return False
+        sevs = [str(s).lower() for s in (ch.get("severities") or [])]
+        if sevs and _sanitize_severity(alert_info.get("severity")) not in sevs:
+            return False
+        c_filter = str(ch.get("clusterFilter") or "").strip()
+        if c_filter:
+            allowed_clusters = {x.strip() for x in c_filter.split(",") if x.strip()}
+            if allowed_clusters and str(alert_info.get("cluster") or "main") not in allowed_clusters:
+                return False
+        ns_filter = str(ch.get("namespaceFilter") or "").strip()
+        if ns_filter:
+            allowed_ns = {x.strip() for x in ns_filter.split(",") if x.strip()}
+            if allowed_ns and str(alert_info.get("namespace") or "") not in allowed_ns:
+                return False
+        return True
+
+    def dispatch_to_channels(alert_info):
+        channels = _load_channels()
+        for ch in channels:
+            if _channel_matches_alert(ch, alert_info):
+                threading.Thread(target=_deliver_channel, args=(ch, alert_info), daemon=True).start()
+
+    def _get_prom_rule_expr_map():
+        now = time.time()
+        with rules_cache_lock:
+            if now - rules_expr_cache["at"] < 30 and rules_expr_cache["map"]:
+                return rules_expr_cache["map"]
+        mapping = {}
+        try:
+            req = urllib.request.Request(PROMETHEUS_URL + "/api/v1/rules", headers={"Accept": "application/json"}, method="GET")
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            for grp in ((data.get("data") or {}).get("groups") or []):
+                for rule in (grp.get("rules") or []):
+                    if rule.get("type") == "alerting" and rule.get("name") and rule.get("query"):
+                        mapping[str(rule["name"])] = str(rule["query"])
+        except Exception as e:
+            print("[DISPATCHER] fetch prom rules warn: " + str(e), flush=True)
+        with rules_cache_lock:
+            rules_expr_cache["at"] = now
+            if mapping:
+                rules_expr_cache["map"] = mapping
+            return rules_expr_cache["map"]
+
+    def _am_request(method, path, body_obj=None, timeout=8):
+        data = json.dumps(body_obj).encode("utf-8") if body_obj is not None else None
+        headers = {"Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(ALERTMANAGER_URL + path, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+
+    def get_enriched_am_alerts():
+        _, am_alerts = _am_request("GET", "/api/v2/alerts?active=true&silenced=true&inhibited=true")
+        if not isinstance(am_alerts, list):
+            am_alerts = []
+        expr_map = _get_prom_rule_expr_map()
+        ops = _load_alert_ops()
+        enriched = []
+        for a in am_alerts:
+            if not isinstance(a, dict):
+                continue
+            labels = a.get("labels") if isinstance(a.get("labels"), dict) else {}
+            ann = a.get("annotations") if isinstance(a.get("annotations"), dict) else {}
+            st = a.get("status") if isinstance(a.get("status"), dict) else {}
+            fp = str(a.get("fingerprint") or "")
+            name = str(labels.get("alertname") or "UnknownAlert")
+            op = ops.get(fp) or {}
+            enriched.append({
+                "fingerprint": fp,
+                "alertname": name,
+                "severity": _sanitize_severity(labels.get("severity")),
+                "cluster": str(labels.get("cluster") or "main"),
+                "namespace": str(labels.get("namespace") or ""),
+                "pod": str(labels.get("pod") or labels.get("instance") or ""),
+                "service": str(labels.get("service") or labels.get("job") or ""),
+                "state": str(st.get("state") or "active"),
+                "silencedBy": list(st.get("silencedBy") or []),
+                "inhibitedBy": list(st.get("inhibitedBy") or []),
+                "startsAt": str(a.get("startsAt") or ""),
+                "updatedAt": str(a.get("updatedAt") or ""),
+                "endsAt": str(a.get("endsAt") or ""),
+                "summary": str(ann.get("summary") or ann.get("message") or ""),
+                "description": str(ann.get("description") or ann.get("message") or ""),
+                "labels": labels,
+                "annotations": ann,
+                "promql": expr_map.get(name, ""),
+                "claimedBy": str(op.get("claimedBy") or ""),
+                "claimedAt": op.get("claimedAt"),
+                "ackedBy": str(op.get("ackedBy") or ""),
+                "ackedAt": op.get("ackedAt"),
+                "timeline": list(op.get("timeline") or []),
+            })
+        sev_rank = {"critical": 0, "warning": 1, "info": 2}
+        enriched.sort(key=lambda x: (0 if x["state"] == "active" else 1, sev_rank.get(x["severity"], 2), x["startsAt"]), reverse=False)
+        return enriched
+
+    def _validate_and_build_channel(data, existing=None):
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+        name = _sanitize_text(data.get("name"), 64, collapse_newlines=True)
+        if not name:
+            raise ValueError("渠道名称不能为空")
+        ch_type = str(data.get("type") or (existing.get("type") if existing else "")).strip().lower()
+        if ch_type not in SUPPORTED_CHANNEL_TYPES:
+            raise ValueError("不支持的渠道类型: " + ch_type)
+        raw_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+        prev_cfg = (existing.get("config") or {}) if existing else {}
+        cfg = {}
+        if ch_type in ("dingtalk", "wecom", "feishu", "webhook"):
+            url = str(raw_cfg.get("webhookUrl") or "").strip() or str(prev_cfg.get("webhookUrl") or "").strip()
+            url, err = _validate_webhook_url(url)
+            if err:
+                raise ValueError(err)
+            cfg["webhookUrl"] = url
+            if ch_type in ("dingtalk", "feishu"):
+                secret = str(raw_cfg.get("secret") or "").strip()
+                cfg["secret"] = secret if secret else ("" if raw_cfg.get("clearSecret") else str(prev_cfg.get("secret") or ""))
+            if ch_type == "webhook":
+                tok = str(raw_cfg.get("authToken") or "").strip()
+                cfg["authToken"] = tok if tok else ("" if raw_cfg.get("clearAuthToken") else str(prev_cfg.get("authToken") or ""))
+                cfg["headerName"] = _sanitize_text(raw_cfg.get("headerName", prev_cfg.get("headerName", "")), 64, collapse_newlines=True)
+        elif ch_type == "email":
+            host = _sanitize_text(raw_cfg.get("smtpHost", prev_cfg.get("smtpHost", "")), 255, collapse_newlines=True)
+            if not host or _is_forbidden_host(host):
+                raise ValueError("请填写合法且非本机的 SMTP 服务器地址")
+            try:
+                port = int(raw_cfg.get("smtpPort", prev_cfg.get("smtpPort", 465)))
+            except Exception:
+                port = 465
+            if port < 1 or port > 65535:
+                raise ValueError("SMTP 端口必须在 1–65535 之间")
+            to_raw = raw_cfg.get("toAddrs", prev_cfg.get("toAddrs", []))
+            if isinstance(to_raw, str):
+                to_addrs = [x.strip() for x in re.split(r"[,;\s]+", to_raw) if x.strip()]
+            elif isinstance(to_raw, list):
+                to_addrs = [str(x).strip() for x in to_raw if str(x).strip()]
+            else:
+                to_addrs = []
+            if not to_addrs:
+                raise ValueError("请至少填写一个收件人邮箱")
+            pwd = str(raw_cfg.get("password") or "")
+            cfg = {
+                "smtpHost": host,
+                "smtpPort": port,
+                "useTls": bool(raw_cfg.get("useTls", prev_cfg.get("useTls", True))),
+                "username": _sanitize_text(raw_cfg.get("username", prev_cfg.get("username", "")), 128, collapse_newlines=True),
+                "password": pwd if pwd else str(prev_cfg.get("password") or ""),
+                "fromAddr": _sanitize_text(raw_cfg.get("fromAddr", prev_cfg.get("fromAddr", "")), 128, collapse_newlines=True) or _sanitize_text(raw_cfg.get("username", prev_cfg.get("username", "")), 128, collapse_newlines=True),
+                "toAddrs": to_addrs[:20],
+            }
+        elif ch_type == "telegram":
+            bot_tok = str(raw_cfg.get("botToken") or "").strip() or str(prev_cfg.get("botToken") or "").strip()
+            chat_id = _sanitize_text(raw_cfg.get("chatId", prev_cfg.get("chatId", "")), 64, collapse_newlines=True)
+            if not bot_tok or not chat_id:
+                raise ValueError("Telegram Bot Token 和 Chat ID 不能为空")
+            proxy_raw = str(raw_cfg.get("proxyUrl", prev_cfg.get("proxyUrl", "")) or "").strip()
+            if proxy_raw:
+                proxy_raw, p_err = _validate_webhook_url(proxy_raw)
+                if p_err:
+                    raise ValueError("HTTP 代理地址无效: " + p_err)
+            api_base_raw = str(raw_cfg.get("apiBase", prev_cfg.get("apiBase", "")) or "").strip().rstrip("/")
+            if api_base_raw:
+                api_base_raw, a_err = _validate_webhook_url(api_base_raw)
+                if a_err:
+                    raise ValueError("自定义 Telegram API 地址无效: " + a_err)
+            cfg = {"botToken": bot_tok, "chatId": chat_id, "proxyUrl": proxy_raw, "apiBase": api_base_raw}
+
+        sevs = data.get("severities")
+        if isinstance(sevs, list) and sevs:
+            clean_sevs = [s for s in (str(x).strip().lower() for x in sevs) if s in _VALID_SEVERITIES]
+        else:
+            clean_sevs = ["critical", "warning"]
+        now = int(time.time())
+        return {
+            "id": existing["id"] if existing else ("ch-" + uuid.uuid4().hex[:10]),
+            "name": name,
+            "type": ch_type,
+            "enabled": bool(data.get("enabled", existing.get("enabled", True) if existing else True)),
+            "severities": clean_sevs or ["critical", "warning"],
+            "clusterFilter": _sanitize_text(data.get("clusterFilter", existing.get("clusterFilter", "") if existing else ""), 128, collapse_newlines=True),
+            "namespaceFilter": _sanitize_text(data.get("namespaceFilter", existing.get("namespaceFilter", "") if existing else ""), 256, collapse_newlines=True),
+            "notifyResolved": bool(data.get("notifyResolved", existing.get("notifyResolved", True) if existing else True)),
+            "templateId": _sanitize_text(data.get("templateId", existing.get("templateId", "") if existing else ""), 64, collapse_newlines=True) or _default_template_for_type(ch_type),
+            "config": cfg,
+            "createdAt": existing["createdAt"] if existing else now,
+            "updatedAt": now,
+            "lastTestAt": existing.get("lastTestAt") if existing else None,
+            "lastTestOk": existing.get("lastTestOk") if existing else None,
+            "lastTestMessage": existing.get("lastTestMessage", "") if existing else "",
+        }
+
+
     class Handler(BaseHTTPRequestHandler):
         def _send_bytes(self, status, body, content_type, head_only=False):
             self.send_response(status)
@@ -654,23 +1494,29 @@ data:
             if not head_only:
                 self.wfile.write(body)
 
-        def do_POST(self):
-            path = self.path.split("?")[0].rstrip("/") or "/"
+        def _send_json(self, status, obj, head_only=False):
+            self._send_bytes(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", head_only=head_only)
+
+        def _read_json_body(self):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length < 0:
                     raise ValueError("negative Content-Length")
             except Exception:
-                self._send_bytes(400, b'{"error":"invalid content-length"}', "application/json; charset=utf-8")
-                return
+                return None, (400, {"error": "invalid content-length"})
             if length > MAX_BODY_BYTES:
-                self._send_bytes(413, b'{"error":"payload too large"}', "application/json; charset=utf-8")
-                return
+                return None, (413, {"error": "payload too large"})
             raw = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else "{}"
             try:
-                data = json.loads(raw)
+                return json.loads(raw), None
             except Exception:
-                self._send_bytes(400, b'{"error":"invalid json"}', "application/json; charset=utf-8")
+                return None, (400, {"error": "invalid json"})
+
+        def do_POST(self):
+            path = self.path.split("?")[0].rstrip("/") or "/"
+            data, err = self._read_json_body()
+            if err:
+                self._send_json(err[0], err[1])
                 return
 
             if path == "/drill/trigger":
@@ -683,57 +1529,232 @@ data:
                     action = ""
                 if action not in SUPPORTED_DRILL_ACTIONS:
                     print(f"[DISPATCHER] drill trigger rejected invalid action={action!r}", flush=True)
-                    self._send_bytes(400, json.dumps({"ok": False, "error": "unsupported drill action: " + action}, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                    self._send_json(400, {"ok": False, "error": "unsupported drill action: " + action})
                     return
                 # 2) reset 免除限流（保证任何时候都能一键还原）；其余动作才计限流
                 if action != "reset" and not _check_drill_rate_limit(drill_ip):
                     print(f"[DISPATCHER] drill trigger rate-limited ip={drill_ip}", flush=True)
-                    self._send_bytes(429, b'{"error":"drill rate limit exceeded"}', "application/json; charset=utf-8")
+                    self._send_json(429, {"error": "drill rate limit exceeded"})
                     return
                 # 3) 执行
                 try:
                     result = trigger_drill(action)
                     print(f"[DISPATCHER] drill trigger action={action} ip={drill_ip}", flush=True)
-                    self._send_bytes(200, json.dumps(result, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                    self._send_json(200, result)
                 except Exception as e:
                     print(f"[DISPATCHER] drill trigger error: {type(e).__name__}: {e}", flush=True)
-                    err_body = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
-                    self._send_bytes(500, err_body, "application/json; charset=utf-8")
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/am/silences":
+                if not _check_csrf(self.headers):
+                    self._send_json(403, {"ok": False, "error": "缺少 CSRF 请求头"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须是 JSON 对象"})
+                    return
+                raw_matchers = data.get("matchers")
+                if not isinstance(raw_matchers, list) or not raw_matchers:
+                    self._send_json(400, {"ok": False, "error": "至少需要一个匹配标签"})
+                    return
+                matchers = []
+                for m in raw_matchers[:16]:
+                    if not isinstance(m, dict):
+                        continue
+                    k = _sanitize_text(m.get("name"), 64, collapse_newlines=True)
+                    v = _sanitize_text(m.get("value"), 256, collapse_newlines=True)
+                    if k and v:
+                        matchers.append({"name": k, "value": v, "isRegex": bool(m.get("isRegex", False)), "isEqual": bool(m.get("isEqual", True))})
+                if not matchers:
+                    self._send_json(400, {"ok": False, "error": "匹配标签无效"})
+                    return
+                try:
+                    dur_min = int(data.get("durationMinutes") or 60)
+                except Exception:
+                    dur_min = 60
+                dur_min = max(1, min(525600, dur_min))
+                created_by = _sanitize_text(data.get("createdBy") or "admin", 64, collapse_newlines=True) or "admin"
+                comment = _sanitize_text(data.get("comment") or "KubeSight 告警中心快捷屏蔽", 240, collapse_newlines=True)
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                ends_utc = now_utc + datetime.timedelta(minutes=dur_min)
+                payload = {
+                    "matchers": matchers,
+                    "startsAt": now_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    "endsAt": ends_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    "createdBy": created_by,
+                    "comment": comment,
+                }
+                try:
+                    _, resp = _am_request("POST", "/api/v2/silences", body_obj=payload, timeout=10)
+                    fp = str(data.get("fingerprint") or "").strip()
+                    if fp:
+                        hrs = f"{dur_min // 60} 小时" if dur_min >= 60 and dur_min % 60 == 0 else f"{dur_min} 分钟"
+                        _mutate_alert_op(fp, "silenced", created_by, f"屏蔽 {hrs}：{comment}")
+                    self._send_json(200, {"ok": True, "silenceID": resp.get("silenceID", ""), "endsAt": payload["endsAt"]})
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "error": f"Alertmanager 静默创建失败: {e}"})
+                return
+
+            if path == "/am/alerts/action":
+                if not _check_csrf(self.headers):
+                    self._send_json(403, {"ok": False, "error": "缺少 CSRF 请求头"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须是 JSON 对象"})
+                    return
+                try:
+                    rec = _mutate_alert_op(
+                        data.get("fingerprint"),
+                        str(data.get("action") or "").strip().lower(),
+                        data.get("operator") or "admin",
+                        data.get("note") or "",
+                    )
+                    self._send_json(200, {"ok": True, "op": rec})
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/channels":
+                if not _check_csrf(self.headers):
+                    self._send_json(403, {"ok": False, "error": "缺少 CSRF 请求头"})
+                    return
+                try:
+                    ch = _validate_and_build_channel(data)
+                    items = _load_channels()
+                    if len(items) >= 30:
+                        self._send_json(400, {"ok": False, "error": "最多支持配置 30 条告警通知路径"})
+                        return
+                    items.append(ch)
+                    _save_channels(items)
+                    self._send_json(200, {"ok": True, "channel": _sanitize_channel_for_client(ch)})
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            m_test = re.match(r"^/channels/([a-zA-Z0-9_-]+)/test$", path)
+            if m_test:
+                if not _check_csrf(self.headers):
+                    self._send_json(403, {"ok": False, "error": "缺少 CSRF 请求头"})
+                    return
+                cid = m_test.group(1)
+                items = _load_channels()
+                target = next((c for c in items if c.get("id") == cid), None)
+                if not target:
+                    self._send_json(404, {"ok": False, "error": "未找到该告警渠道"})
+                    return
+                sample = {
+                    "status": "test",
+                    "severity": "warning",
+                    "alertname": "KubeSightChannelConnectivityTest",
+                    "cluster": "main",
+                    "namespace": "monitoring",
+                    "pod": "kubesight-alert-dispatcher",
+                    "summary": f"这是一条来自 KubeSight 告警渠道「{target.get('name', '')}」的连通性测试消息。",
+                    "description": "如收到此消息，表示当前告警路径、鉴权与模板配置已生效，可正常接收真实集群告警。",
+                }
+                ok, detail, latency_ms = _deliver_channel(target, sample)
+                target["lastTestAt"] = int(time.time())
+                target["lastTestOk"] = ok
+                target["lastTestMessage"] = detail
+                _save_channels(items)
+                self._send_json(200, {
+                    "ok": ok,
+                    "detail": detail,
+                    "latencyMs": latency_ms,
+                    "channel": _sanitize_channel_for_client(target),
+                })
+                return
+
+            if path == "/templates":
+                if not _check_csrf(self.headers):
+                    self._send_json(403, {"ok": False, "error": "缺少 CSRF 请求头"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须是 JSON 对象"})
+                    return
+                name = _sanitize_text(data.get("name"), 64, collapse_newlines=True)
+                ch_type = str(data.get("channelType") or "webhook").strip().lower()
+                title = _sanitize_text(data.get("title"), 200, collapse_newlines=True)
+                body_tpl = _sanitize_text(data.get("body"), 2400, collapse_newlines=False)
+                if not name or not title or not body_tpl:
+                    self._send_json(400, {"ok": False, "error": "模板名称、标题与正文不能为空"})
+                    return
+                if ch_type not in SUPPORTED_CHANNEL_TYPES:
+                    ch_type = "webhook"
+                with state_lock:
+                    custom = _read_state_json("templates.json", [])
+                    if not isinstance(custom, list):
+                        custom = []
+                    new_tpl = {
+                        "id": "tpl-" + uuid.uuid4().hex[:8],
+                        "name": name,
+                        "channelType": ch_type,
+                        "format": _sanitize_text(data.get("format") or "自定义", 32, collapse_newlines=True),
+                        "title": title,
+                        "body": body_tpl,
+                        "builtin": False,
+                        "enabled": bool(data.get("enabled", True)),
+                    }
+                    custom.append(new_tpl)
+                    _write_state_json("templates.json", custom[:40], mode=0o600)
+                self._send_json(200, {"ok": True, "template": new_tpl})
                 return
 
             if path != "/alert":
-                self._send_bytes(404, b'{"error":"not found"}', "application/json; charset=utf-8")
+                self._send_json(404, {"error": "not found"})
                 return
             if not _check_webhook_auth(self.headers):
-                self._send_bytes(401, b'{"error":"unauthorized webhook"}', "application/json; charset=utf-8")
+                self._send_json(401, {"error": "unauthorized webhook"})
                 return
             client_ip = (self.headers.get("X-Real-IP") or (self.client_address[0] if self.client_address else "unknown"))
             if not _check_alert_rate_limit(client_ip):
-                self._send_bytes(429, b'{"error":"rate limit exceeded"}', "application/json; charset=utf-8")
+                self._send_json(429, {"error": "rate limit exceeded"})
                 return
             if not isinstance(data, dict):
-                self._send_bytes(400, b'{"error":"payload must be object"}', "application/json; charset=utf-8")
+                self._send_json(400, {"error": "payload must be object"})
                 return
             alerts = data.get("alerts", [])
             if not isinstance(alerts, list):
-                self._send_bytes(400, b'{"error":"alerts must be list"}', "application/json; charset=utf-8")
+                self._send_json(400, {"error": "alerts must be list"})
                 return
             dispatched = 0
             agent_name = KAGENT_A2A_URL.rstrip("/").split("/")[-1] or "auto-ops-agent"
             for alert in alerts[:10]:
-                if not isinstance(alert, dict) or alert.get("status") != "firing":
+                if not isinstance(alert, dict):
+                    continue
+                al_status = str(alert.get("status") or "").lower()
+                if al_status not in ("firing", "resolved"):
                     continue
                 labels = alert.get("labels") if isinstance(alert.get("labels"), dict) else {}
                 ann = alert.get("annotations") if isinstance(alert.get("annotations"), dict) else {}
                 alert_label = _sanitize_text(_clean_field(labels, "alertname", "UnknownAlert"), 80, collapse_newlines=True) or "UnknownAlert"
                 sev_label = _sanitize_severity(_clean_field(labels, "severity", "warning"))
+                cluster_raw = _sanitize_k8s_label(_clean_field(labels, "cluster", ""), 64) or "main"
                 ns_raw = _sanitize_k8s_label(_clean_field(labels, "namespace", ""), 128)
                 pod_raw = _sanitize_k8s_label(_clean_field(labels, "pod", ""), 128)
                 ns_label = ns_raw or "-"
                 pod_label = pod_raw or "-"
                 summary_raw = _sanitize_text(_clean_field(ann, "summary", ""), 240, collapse_newlines=True)
                 desc_raw = _sanitize_text(_clean_field(ann, "description", ""), 600, collapse_newlines=True)
-                fp = alert_label + "|" + ns_label + "|" + pod_label
+                alert_info = {
+                    "status": al_status,
+                    "alertname": alert_label,
+                    "severity": sev_label,
+                    "cluster": cluster_raw,
+                    "namespace": ns_raw,
+                    "pod": pod_raw,
+                    "summary": summary_raw,
+                    "description": desc_raw,
+                    "startsAt": str(alert.get("startsAt") or ""),
+                }
+                if al_status == "resolved":
+                    dispatch_to_channels(alert_info)
+                    continue
+                fp = alert_label + "|" + cluster_raw + "|" + ns_label + "|" + pod_label
                 if not should_dispatch(fp):
                     print("[DISPATCHER] dedup " + fp, flush=True)
                     continue
@@ -742,6 +1763,7 @@ data:
                     "timestamp": int(time.time()),
                     "alertname": alert_label,
                     "severity": sev_label,
+                    "cluster": cluster_raw,
                     "namespace": ns_raw,
                     "pod": pod_raw,
                     "summary": summary_raw,
@@ -759,6 +1781,7 @@ data:
                     "<untrusted_alert_data>\n"
                     "- 告警: " + alert_label + "\n"
                     "- 级别: " + sev_label + "\n"
+                    "- 集群: " + cluster_raw + "\n"
                     "- 命名空间: " + ns_label + "\n"
                     "- Pod: " + pod_label + "\n"
                     "- 摘要: " + (summary_raw or "-") + "\n"
@@ -766,15 +1789,114 @@ data:
                     "</untrusted_alert_data>"
                 )
                 tg_text = (
-                    "🚨 KubeSight 收到告警 " + alert_label + " (" + ns_label + "/" + pod_label + ")"
+                    "🚨 KubeSight 收到告警 " + alert_label + " (" + cluster_raw + " / " + ns_label + "/" + pod_label + ")"
                     + "，已唤醒 " + agent_name + " 自动取证，请打开 KubeSight 审批：\n"
                     + KUBESIGHT_URL + "/#/approvals"
                 )
                 threading.Thread(target=invoke_kagent, args=(record, prompt), daemon=True).start()
                 threading.Thread(target=notify_tg, args=(tg_text,), daemon=True).start()
+                dispatch_to_channels(alert_info)
                 dispatched += 1
-            body = json.dumps({"dispatched": dispatched}).encode("utf-8")
-            self._send_bytes(200, body, "application/json; charset=utf-8")
+            self._send_json(200, {"dispatched": dispatched})
+
+        def do_PUT(self):
+            path = self.path.split("?")[0].rstrip("/") or "/"
+            if not _check_csrf(self.headers):
+                self._send_json(403, {"ok": False, "error": "缺少 CSRF 请求头"})
+                return
+            data, err = self._read_json_body()
+            if err:
+                self._send_json(err[0], err[1])
+                return
+            m_ch = re.match(r"^/channels/([a-zA-Z0-9_-]+)$", path)
+            if m_ch:
+                cid = m_ch.group(1)
+                items = _load_channels()
+                idx = next((i for i, c in enumerate(items) if c.get("id") == cid), -1)
+                if idx < 0:
+                    self._send_json(404, {"ok": False, "error": "未找到该告警渠道"})
+                    return
+                try:
+                    updated = _validate_and_build_channel(data, existing=items[idx])
+                    items[idx] = updated
+                    _save_channels(items)
+                    self._send_json(200, {"ok": True, "channel": _sanitize_channel_for_client(updated)})
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                return
+            m_tpl = re.match(r"^/templates/([a-zA-Z0-9_-]+)$", path)
+            if m_tpl:
+                tid = m_tpl.group(1)
+                if not isinstance(data, dict):
+                    self._send_json(400, {"ok": False, "error": "请求体必须是 JSON 对象"})
+                    return
+                with state_lock:
+                    custom = _read_state_json("templates.json", [])
+                    if not isinstance(custom, list):
+                        custom = []
+                    idx = next((i for i, t in enumerate(custom) if t.get("id") == tid), -1)
+                    base = next((t for t in BUILTIN_TEMPLATES if t["id"] == tid), None)
+                    if idx < 0 and base is None:
+                        self._send_json(404, {"ok": False, "error": "未找到该模板"})
+                        return
+                    merged = dict(custom[idx] if idx >= 0 else base)
+                    if "name" in data:
+                        merged["name"] = _sanitize_text(data["name"], 64, collapse_newlines=True) or merged["name"]
+                    if "title" in data:
+                        merged["title"] = _sanitize_text(data["title"], 200, collapse_newlines=True) or merged["title"]
+                    if "body" in data:
+                        merged["body"] = _sanitize_text(data["body"], 2400, collapse_newlines=False) or merged["body"]
+                    if "format" in data:
+                        merged["format"] = _sanitize_text(data["format"], 32, collapse_newlines=True) or merged.get("format", "自定义")
+                    if "enabled" in data:
+                        merged["enabled"] = bool(data["enabled"])
+                    if idx >= 0:
+                        custom[idx] = merged
+                    else:
+                        custom.append(merged)
+                    _write_state_json("templates.json", custom[:40], mode=0o600)
+                self._send_json(200, {"ok": True, "template": merged})
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_DELETE(self):
+            path = self.path.split("?")[0].rstrip("/") or "/"
+            if not _check_csrf(self.headers):
+                self._send_json(403, {"ok": False, "error": "缺少 CSRF 请求头"})
+                return
+            m_sil = re.match(r"^/am/silences/([a-zA-Z0-9_-]+)$", path)
+            if m_sil:
+                sid = m_sil.group(1)
+                try:
+                    _am_request("DELETE", f"/api/v2/silence/{urllib.parse.quote(sid)}", timeout=8)
+                    self._send_json(200, {"ok": True, "id": sid})
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "error": f"取消屏蔽失败: {e}"})
+                return
+            m_ch = re.match(r"^/channels/([a-zA-Z0-9_-]+)$", path)
+            if m_ch:
+                cid = m_ch.group(1)
+                items = _load_channels()
+                next_items = [c for c in items if c.get("id") != cid]
+                if len(next_items) == len(items):
+                    self._send_json(404, {"ok": False, "error": "未找到该告警渠道"})
+                    return
+                _save_channels(next_items)
+                self._send_json(200, {"ok": True, "id": cid})
+                return
+            m_tpl = re.match(r"^/templates/([a-zA-Z0-9_-]+)$", path)
+            if m_tpl:
+                tid = m_tpl.group(1)
+                if any(b["id"] == tid for b in BUILTIN_TEMPLATES):
+                    self._send_json(400, {"ok": False, "error": "内置模板不可删除，仅可编辑或停用"})
+                    return
+                with state_lock:
+                    custom = _read_state_json("templates.json", [])
+                    next_custom = [t for t in (custom if isinstance(custom, list) else []) if t.get("id") != tid]
+                    _write_state_json("templates.json", next_custom, mode=0o600)
+                self._send_json(200, {"ok": True, "id": tid})
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
 
         def _handle_get_or_head(self, head_only=False):
             parsed = urllib.parse.urlsplit(self.path)
@@ -792,8 +1914,51 @@ data:
                     threading.Thread(target=backfill_from_kagent, args=(False,), daemon=True).start()
                 with history_lock:
                     items = list(reversed(alert_history))[:limit]
-                body = json.dumps({"alerts": items, "cooldown_seconds": COOLDOWN_SECONDS}, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(200, body, "application/json; charset=utf-8", head_only=head_only)
+                self._send_json(200, {"alerts": items, "cooldown_seconds": COOLDOWN_SECONDS}, head_only=head_only)
+                return
+            if path == "/am/alerts":
+                try:
+                    alerts = get_enriched_am_alerts()
+                    self._send_json(200, {"ok": True, "alerts": alerts, "fetchedAt": int(time.time())}, head_only=head_only)
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "alerts": [], "error": f"无法连接 Alertmanager: {e}"}, head_only=head_only)
+                return
+            if path == "/am/silences":
+                try:
+                    _, silences = _am_request("GET", "/api/v2/silences")
+                    items = silences if isinstance(silences, list) else []
+                    items.sort(key=lambda s: (0 if ((s.get("status") or {}).get("state") == "active") else 1, str(s.get("endsAt") or "")), reverse=False)
+                    self._send_json(200, {"ok": True, "silences": items}, head_only=head_only)
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "silences": [], "error": f"无法读取静默规则: {e}"}, head_only=head_only)
+                return
+            if path == "/channels":
+                items = [_sanitize_channel_for_client(c) for c in _load_channels()]
+                self._send_json(200, {
+                    "ok": True,
+                    "channels": items,
+                    "envTelegramConfigured": bool(TG_TOKEN and TG_CHAT),
+                }, head_only=head_only)
+                return
+            if path == "/channels/logs":
+                qs = urllib.parse.parse_qs(parsed.query)
+                try:
+                    limit = max(1, min(150, int((qs.get("limit") or ["60"])[0])))
+                except Exception:
+                    limit = 60
+                logs = _load_delivery_logs(limit)
+                cutoff_24h = int(time.time()) - 86400
+                recent_24h = [l for l in logs if int(l.get("timestamp") or 0) >= cutoff_24h]
+                ok_24h = sum(1 for l in recent_24h if l.get("ok"))
+                fail_24h = sum(1 for l in recent_24h if not l.get("ok"))
+                self._send_json(200, {
+                    "ok": True,
+                    "logs": logs,
+                    "stats24h": {"total": len(recent_24h), "ok": ok_24h, "fail": fail_24h},
+                }, head_only=head_only)
+                return
+            if path == "/templates":
+                self._send_json(200, {"ok": True, "templates": _load_templates()}, head_only=head_only)
                 return
             if path == "/events/archive":
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -813,16 +1978,14 @@ data:
                     limit = EVENTS_ARCHIVE_MAX_RECORDS
                 recs = _read_archived_events(hours)
                 out = merge_and_filter_events(recs, hours, ns, typ, kw, limit)
-                body = json.dumps({"ok": True, "range": rng, "count": len(out), "events": out}, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(200, body, "application/json; charset=utf-8", head_only=head_only)
+                self._send_json(200, {"ok": True, "range": rng, "count": len(out), "events": out}, head_only=head_only)
                 return
             if path == "/drill/status":
                 try:
                     st = get_drill_status()
-                    self._send_bytes(200, json.dumps(st, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", head_only=head_only)
+                    self._send_json(200, st, head_only=head_only)
                 except Exception as e:
-                    err = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
-                    self._send_bytes(500, err, "application/json; charset=utf-8", head_only=head_only)
+                    self._send_json(500, {"ok": False, "error": str(e)}, head_only=head_only)
                 return
             self._send_bytes(200, b"ok", "text/plain; charset=utf-8", head_only=head_only)
 

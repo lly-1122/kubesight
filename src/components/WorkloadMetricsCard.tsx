@@ -9,6 +9,7 @@ import {
 import type { TimeRangeMinutes, TimeSeriesPoint } from '@/types/kagent';
 
 interface WorkloadMetricsCardProps {
+  clusterId?: string;
   kind: WorkloadMetricKind;
   namespace: string;
   name: string;
@@ -249,10 +250,15 @@ function MiniSmoothChart({
   );
 }
 
-export function WorkloadMetricsCard({ kind, namespace, name }: WorkloadMetricsCardProps) {
+export function WorkloadMetricsCard({
+  clusterId = 'main',
+  kind,
+  namespace,
+  name,
+}: WorkloadMetricsCardProps) {
   const [windowMinutes, setWindowMinutes] = useState<TimeRangeMinutes>(60);
   const [refreshNonce, setRefreshNonce] = useState(0);
-  const requestKey = `${kind}/${namespace}/${name}/${windowMinutes}#${refreshNonce}`;
+  const requestKey = `${clusterId}/${kind}/${namespace}/${name}/${windowMinutes}#${refreshNonce}`;
   const [loadedKey, setLoadedKey] = useState('');
   const [series, setSeries] = useState<WorkloadHistorySeries | null>(null);
 
@@ -260,8 +266,8 @@ export function WorkloadMetricsCard({ kind, namespace, name }: WorkloadMetricsCa
 
   useEffect(() => {
     let active = true;
-    const curKey = `${kind}/${namespace}/${name}/${windowMinutes}#${refreshNonce}`;
-    void fetchWorkloadHistory(kind, namespace, name, windowMinutes).then((data) => {
+    const curKey = `${clusterId}/${kind}/${namespace}/${name}/${windowMinutes}#${refreshNonce}`;
+    void fetchWorkloadHistory(kind, namespace, name, windowMinutes, clusterId).then((data) => {
       if (!active) return;
       setSeries(data);
       setLoadedKey(curKey);
@@ -269,7 +275,7 @@ export function WorkloadMetricsCard({ kind, namespace, name }: WorkloadMetricsCa
     return () => {
       active = false;
     };
-  }, [kind, namespace, name, windowMinutes, refreshNonce]);
+  }, [clusterId, kind, namespace, name, windowMinutes, refreshNonce]);
 
   const timeOpts: Array<{ value: TimeRangeMinutes; label: string }> = [
     { value: 15, label: '15m' },

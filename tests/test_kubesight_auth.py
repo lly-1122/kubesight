@@ -105,8 +105,8 @@ class KubeSightAuthSecurityTests(unittest.TestCase):
 
     def test_bruteforce_progressive_lockout_and_reset(self):
         ip = "10.0.0.99"
-        # 5 failed attempts against a bogus user locks ONLY (ip, bogus_user), NOT admin on same NAT IP!
-        for _ in range(4):
+        # 3 failed attempts against a bogus user locks ONLY (ip, bogus_user), NOT admin on same NAT IP!
+        for _ in range(2):
             status, payload, token = self.svc.authenticate("nosuchuser_zz9", "bad-pass", "", ip, "ua")
             self.assertEqual(status, 401)
             self.assertIsNone(token)
@@ -122,8 +122,8 @@ class KubeSightAuthSecurityTests(unittest.TestCase):
         self.assertEqual(status_admin, 200)
         self.assertIsNotNone(admin_token)
 
-        # Now attack admin directly 5 times from same IP -> locks (ip, admin)
-        for _ in range(4):
+        # Now attack admin directly 3 times from same IP -> locks (ip, admin)
+        for _ in range(2):
             st, _, _ = self.svc.authenticate("admin", "bad-pass", "", ip, "ua")
             self.assertEqual(st, 401)
         st_lock, payload_lock, _ = self.svc.authenticate("admin", "bad-pass", "", ip, "ua")

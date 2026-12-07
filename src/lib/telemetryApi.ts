@@ -10,6 +10,7 @@ import type {
   TimeRangeMinutes,
   TimeSeriesPoint,
 } from '../types/kagent';
+import { DEFAULT_CLUSTER_ID, scopePromqlToCluster } from './clusterRegistry.ts';
 import { assembleNodeTelemetry, buildNodeInstanceMatcher } from './nodeTelemetry.ts';
 
 interface PromScalarResult {
@@ -22,9 +23,13 @@ interface PromVectorItem {
   value: [number, string];
 }
 
-async function promQuery(query: string): Promise<PromScalarResult> {
+async function promQuery(
+  query: string,
+  clusterId: string = DEFAULT_CLUSTER_ID,
+): Promise<PromScalarResult> {
+  const scoped = scopePromqlToCluster(query, clusterId);
   try {
-    const res = await fetch(`/prom/api/v1/query?query=${encodeURIComponent(query)}`, {
+    const res = await fetch(`/prom/api/v1/query?query=${encodeURIComponent(scoped)}`, {
       signal: AbortSignal.timeout(4500),
     });
     if (!res.ok) return { ok: false, value: null };
@@ -39,9 +44,13 @@ async function promQuery(query: string): Promise<PromScalarResult> {
   }
 }
 
-async function promVectorQuery(query: string): Promise<{ ok: boolean; items: PromVectorItem[] }> {
+async function promVectorQuery(
+  query: string,
+  clusterId: string = DEFAULT_CLUSTER_ID,
+): Promise<{ ok: boolean; items: PromVectorItem[] }> {
+  const scoped = scopePromqlToCluster(query, clusterId);
   try {
-    const res = await fetch(`/prom/api/v1/query?query=${encodeURIComponent(query)}`, {
+    const res = await fetch(`/prom/api/v1/query?query=${encodeURIComponent(scoped)}`, {
       signal: AbortSignal.timeout(4500),
     });
     if (!res.ok) return { ok: false, items: [] };
@@ -63,10 +72,12 @@ async function promRangeQuery(
   endSec: number,
   stepSec: number,
   scale = 1,
+  clusterId: string = DEFAULT_CLUSTER_ID,
 ): Promise<TimeSeriesPoint[]> {
+  const scoped = scopePromqlToCluster(query, clusterId);
   try {
     const params = new URLSearchParams({
-      query,
+      query: scoped,
       start: String(startSec),
       end: String(endSec),
       step: String(stepSec),
@@ -127,7 +138,10 @@ async function fetchDispatchedAlerts(): Promise<{ ok: boolean; alerts: Dispatche
   }
 }
 
-export async function fetchClusterTelemetry(): Promise<ClusterTelemetry> {
+export async function fetchClusterTelemetry(
+  clusterId: string = DEFAULT_CLUSTER_ID,
+): Promise<ClusterTelemetry> {
+  const c = (clusterId || DEFAULT_CLUSTER_ID).trim() || DEFAULT_CLUSTER_ID;
   const [
     nodeInfoVec,
     nodeRolesVec,
@@ -155,37 +169,40 @@ export async function fetchClusterTelemetry(): Promise<ClusterTelemetry> {
     promAlertRes,
     dispatcherRes,
   ] = await Promise.all([
-    promVectorQuery('kube_node_info'),
-    promVectorQuery('kube_node_role'),
-    promVectorQuery('kube_node_status_condition{status="true"}'),
-    promVectorQuery('kube_node_status_allocatable{resource=~"cpu|memory|pods"}'),
-    promVectorQuery('100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)'),
-    promVectorQuery('count by (instance) (node_cpu_seconds_total{mode="idle"})'),
-    promVectorQuery('node_memory_MemTotal_bytes'),
-    promVectorQuery('node_memory_MemAvailable_bytes'),
-    promVectorQuery('sum by (instance) (node_filesystem_size_bytes{mountpoint="/",fstype!="tmpfs"})'),
-    promVectorQuery('sum by (instance) (node_filesystem_avail_bytes{mountpoint="/",fstype!="tmpfs"})'),
-    promVectorQuery('node_load1'),
-    promVectorQuery('sum by (instance) (rate(node_network_receive_bytes_total{device!~"lo|veth.*|cni.*|flannel.*"}[2m]))'),
-    promVectorQuery('sum by (instance) (rate(node_network_transmit_bytes_total{device!~"lo|veth.*|cni.*|flannel.*"}[2m]))'),
-    promVectorQuery('count by (node) (kube_pod_info)'),
-    promVectorQuery('sum by (node) (kube_pod_container_resource_requests{resource="memory"})'),
-    promVectorQuery('sum by (phase) (kube_pod_status_phase)'),
+    promVectorQuery('kube_node_info', c),
+    promVectorQuery('kube_node_role', c),
+    promVectorQuery('kube_node_status_condition{status="true"}', c),
+    promVectorQuery('kube_node_status_allocatable{resource=~"cpu|memory|pods"}', c),
+    promVectorQuery('100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)', c),
+    promVectorQuery('count by (instance) (node_cpu_seconds_total{mode="idle"})', c),
+    promVectorQuery('node_memory_MemTotal_bytes', c),
+    promVectorQuery('node_memory_MemAvailable_bytes', c),
+    promVectorQuery('sum by (instance) (node_filesystem_size_bytes{mountpoint="/",fstype!="tmpfs"})', c),
+    promVectorQuery('sum by (instance) (node_filesystem_avail_bytes{mountpoint="/",fstype!="tmpfs"})', c),
+    promVectorQuery('node_load1', c),
+    promVectorQuery('sum by (instance) (rate(node_network_receive_bytes_total{device!~"lo|veth.*|cni.*|flannel.*"}[2m]))', c),
+    promVectorQuery('sum by (instance) (rate(node_network_transmit_bytes_total{device!~"lo|veth.*|cni.*|flannel.*"}[2m]))', c),
+    promVectorQuery('count by (node) (kube_pod_info)', c),
+    promVectorQuery('sum by (node) (kube_pod_container_resource_requests{resource="memory"})', c),
+    promVectorQuery('sum by (phase) (kube_pod_status_phase)', c),
     promQuery(
       'count(kube_pod_status_phase{phase="Running"} == 1 and on(namespace,pod) kube_pod_status_ready{condition="false"} == 1)',
+      c,
     ),
-    promQuery('round(sum(increase(kube_pod_container_status_restarts_total[1h])))'),
-    promVectorQuery('count by (namespace) (kube_pod_info)'),
-    promQuery('count(kube_deployment_status_replicas_available)'),
-    promQuery('sum(kube_deployment_status_replicas_unavailable)'),
+    promQuery('round(sum(increase(kube_pod_container_status_restarts_total[1h])))', c),
+    promVectorQuery('count by (namespace) (kube_pod_info)', c),
+    promQuery('count(kube_deployment_status_replicas_available)', c),
+    promQuery('sum(kube_deployment_status_replicas_unavailable)', c),
     promVectorQuery(
       'topk(15, sum by (namespace,pod,node) (rate(container_cpu_usage_seconds_total{container!="",container!="POD"}[5m])))',
+      c,
     ),
     promVectorQuery(
       'topk(15, sum by (namespace,pod,node) (container_memory_working_set_bytes{container!="",container!="POD"}))',
+      c,
     ),
     fetchPromAlerts(),
-    fetchDispatchedAlerts(),
+    c === DEFAULT_CLUSTER_ID ? fetchDispatchedAlerts() : Promise.resolve({ ok: true, alerts: [] }),
   ]);
 
   const nodes = assembleNodeTelemetry({
@@ -318,7 +335,9 @@ export async function fetchClusterTelemetry(): Promise<ClusterTelemetry> {
     namespacePods,
     topCpuPods: parseHotspots(topCpuVec.items),
     topMemPods: parseHotspots(topMemVec.items),
-    promAlerts: promAlertRes.alerts,
+    promAlerts: promAlertRes.alerts.filter(
+      (a) => (a.labels?.cluster || DEFAULT_CLUSTER_ID) === c,
+    ),
     promAvailable,
     dispatchedAlerts: dispatcherRes.alerts,
     dispatcherAvailable: dispatcherRes.ok,
@@ -330,7 +349,9 @@ export async function fetchTelemetryRange(
   windowMinutes: TimeRangeMinutes,
   selectedNode?: Pick<NodeTelemetryItem, 'nodeName' | 'internalIP' | 'instance'> | null,
   includeMultiNodePeak = false,
+  clusterId: string = DEFAULT_CLUSTER_ID,
 ): Promise<TelemetryRangeSeries> {
+  const c = (clusterId || DEFAULT_CLUSTER_ID).trim() || DEFAULT_CLUSTER_ID;
   const endSec = Math.floor(Date.now() / 1000);
   const startSec = endSec - windowMinutes * 60;
   const stepSec = windowMinutes === 15 ? 15 : windowMinutes === 60 ? 60 : 300;
@@ -350,12 +371,16 @@ export async function fetchTelemetryRange(
         startSec,
         endSec,
         stepSec,
+        1,
+        c,
       ),
       promRangeQuery(
         `(1 - (sum(node_memory_MemAvailable_bytes${memFilter}) / sum(node_memory_MemTotal_bytes${memFilter}))) * 100`,
         startSec,
         endSec,
         stepSec,
+        1,
+        c,
       ),
       promRangeQuery(
         `sum(rate(node_network_receive_bytes_total{${netFilter}}[${rateWin}]))`,
@@ -363,6 +388,7 @@ export async function fetchTelemetryRange(
         endSec,
         stepSec,
         1 / 1024, // KB/s
+        c,
       ),
       promRangeQuery(
         `sum(rate(node_network_transmit_bytes_total{${netFilter}}[${rateWin}]))`,
@@ -370,6 +396,7 @@ export async function fetchTelemetryRange(
         endSec,
         stepSec,
         1 / 1024, // KB/s
+        c,
       ),
       !selectedNode && includeMultiNodePeak
         ? promRangeQuery(
@@ -377,6 +404,8 @@ export async function fetchTelemetryRange(
             startSec,
             endSec,
             stepSec,
+            1,
+            c,
           )
         : Promise.resolve(undefined),
       !selectedNode && includeMultiNodePeak
@@ -385,6 +414,8 @@ export async function fetchTelemetryRange(
             startSec,
             endSec,
             stepSec,
+            1,
+            c,
           )
         : Promise.resolve(undefined),
     ]);
@@ -448,6 +479,7 @@ export async function fetchWorkloadHistory(
   namespace: string,
   name: string,
   windowMinutes: TimeRangeMinutes = 60,
+  clusterId: string = DEFAULT_CLUSTER_ID,
 ): Promise<WorkloadHistorySeries> {
   const endSec = Math.floor(Date.now() / 1000);
   const startSec = endSec - windowMinutes * 60;
@@ -456,8 +488,8 @@ export async function fetchWorkloadHistory(
 
   const { cpuQuery, memQuery } = buildWorkloadPromQueries(kind, namespace, name, rateWin);
   const [cpuMillicoresSeries, memMiBSeries] = await Promise.all([
-    promRangeQuery(cpuQuery, startSec, endSec, stepSec, 1000), // cores -> millicores (m)
-    promRangeQuery(memQuery, startSec, endSec, stepSec, 1 / (1024 * 1024)), // bytes -> MiB
+    promRangeQuery(cpuQuery, startSec, endSec, stepSec, 1000, clusterId), // cores -> millicores (m)
+    promRangeQuery(memQuery, startSec, endSec, stepSec, 1 / (1024 * 1024), clusterId), // bytes -> MiB
   ]);
 
   return {

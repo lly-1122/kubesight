@@ -1,14 +1,19 @@
 import {
   Activity,
+  Bell,
   Bot,
   Boxes,
+  Code2,
   CornerDownLeft,
   FlaskConical,
   KeyRound,
   MessageSquare,
   Moon,
+  Radio,
   RefreshCw,
   Search,
+  Server,
+  Shield,
   ShieldAlert,
   Sparkles,
   Sun,
@@ -48,6 +53,8 @@ interface CommandPaletteProps {
   onRefresh: () => void;
   onOpenModelConfig: () => void;
   onOpenFaultDrill: () => void;
+  onOpenClusterOnboarding?: () => void;
+  onOpenCommandCenter?: () => void;
 }
 
 export function CommandPalette({
@@ -66,6 +73,8 @@ export function CommandPalette({
   onRefresh,
   onOpenModelConfig,
   onOpenFaultDrill,
+  onOpenClusterOnboarding,
+  onOpenCommandCenter,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -87,6 +96,38 @@ export function CommandPalette({
         keywords: 'overview dashboard 总览 监控 仪表盘 首页',
         onSelect: () => onChangeTab('overview'),
       },
+      {
+        id: 'nav-alerts',
+        group: '视图与外观',
+        title: '告警中心与多路径通知',
+        subtitle: '认领/静默告警、配置钉钉/企微/飞书/邮件/Telegram 多渠道通知与模板',
+        icon: Bell,
+        keywords: 'alerts silence dingtalk wecom feishu email webhook 告警 静默 屏蔽 钉钉 企微 飞书 邮件 渠道 通知',
+        onSelect: () => onChangeTab('alerts'),
+      },
+      {
+        id: 'nav-metrics',
+        group: '视图与外观',
+        title: '指标查询与服务自动发现',
+        subtitle: 'PromQL 表达式调试台、查询历史与按 Job 自动发现 Exporter 监控页',
+        icon: Code2,
+        keywords: 'metrics promql query history service exporter 指标 查询 表达式 历史 服务 自动发现',
+        onSelect: () => onChangeTab('metrics'),
+      },
+      ...(onOpenCommandCenter
+        ? [
+            {
+              id: 'action-command-center',
+              group: '视图与外观',
+              title: '进入监控指挥中心大屏',
+              subtitle: '全屏暗色态势大屏：综合健康度评分、实时告警流与 24h 投递统计',
+              badge: '大屏',
+              icon: Radio,
+              keywords: 'command center noc screen fullscreen 监控 指挥中心 大屏 全屏 态势',
+              onSelect: onOpenCommandCenter,
+            },
+          ]
+        : []),
       {
         id: 'nav-chat',
         group: '视图与外观',
@@ -116,6 +157,15 @@ export function CommandPalette({
         onSelect: () => onChangeTab('approvals'),
       },
       {
+        id: 'nav-security',
+        group: '视图与外观',
+        title: '安全研判 · AegisOps 联动',
+        subtitle: '一键启停 AegisOps 引擎、捕获网关攻击与 AI 自动研判',
+        icon: Shield,
+        keywords: 'security aegisops secops attack triage 安全 研判 攻击 御枢',
+        onSelect: () => onChangeTab('security'),
+      },
+      {
         id: 'action-fault-drill',
         group: '视图与外观',
         title: '打开故障演练沙盒 (biz-test)',
@@ -125,6 +175,20 @@ export function CommandPalette({
         keywords: 'drill chaos fault test 故障 演练 测试 审批 自愈 回滚',
         onSelect: onOpenFaultDrill,
       },
+      ...(onOpenClusterOnboarding
+        ? [
+            {
+              id: 'action-cluster-onboarding',
+              group: '视图与外观',
+              title: '接入新集群 / 多集群管理',
+              subtitle: '生成 DaemonSet 全节点监控一键接入命令，或管理已接入集群',
+              badge: '多集群',
+              icon: Server,
+              keywords: 'cluster onboard import k3d kubeconfig multi 接入 集群 多集群 添加 导入',
+              onSelect: onOpenClusterOnboarding,
+            },
+          ]
+        : []),
       {
         id: 'action-model-config',
         group: '视图与外观',
@@ -209,6 +273,8 @@ export function CommandPalette({
     getSessionTitle,
     onChangeTab,
     onOpenAgentChat,
+    onOpenClusterOnboarding,
+    onOpenCommandCenter,
     onOpenFaultDrill,
     onOpenModelConfig,
     onOpenSession,

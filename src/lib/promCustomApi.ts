@@ -1,4 +1,5 @@
 import type { NodeTelemetryItem, TimeRangeMinutes, TimeSeriesPoint } from '../types/kagent.ts';
+import { DEFAULT_CLUSTER_ID, scopePromqlToCluster } from './clusterRegistry.ts';
 import { buildNodeScopeAiLines } from './nodeTelemetry.ts';
 
 export type MetricVizType = 'stat' | 'timeseries' | 'top' | 'kagent_pods';
@@ -344,6 +345,7 @@ export async function runPromWidgetQuery(params: {
   selectedNode?: Pick<NodeTelemetryItem, 'nodeName' | 'internalIP' | 'instance'> | null;
   secondaryQuery?: string;
   zeroWhenEmpty?: boolean;
+  clusterId?: string;
   signal?: AbortSignal;
 }): Promise<PromWidgetResult> {
   const {
@@ -356,17 +358,19 @@ export async function runPromWidgetQuery(params: {
     selectedNode = null,
     secondaryQuery,
     zeroWhenEmpty = false,
+    clusterId = DEFAULT_CLUSTER_ID,
     signal,
   } = params;
 
   const activeTemplate = selectedNode && queryByNode ? queryByNode : query;
-  const resolvedQuery = resolvePromQueryTemplate(
+  const templateResolved = resolvePromQueryTemplate(
     activeTemplate,
     namespace,
     timeWindow,
     scope,
     selectedNode,
   );
+  const resolvedQuery = templateResolved ? scopePromqlToCluster(templateResolved, clusterId) : '';
   if (!resolvedQuery) {
     return {
       viz,
@@ -394,9 +398,10 @@ export async function runPromWidgetQuery(params: {
   }
 
   if (viz === 'kagent_pods') {
-    const resolvedCpu = secondaryQuery
+    const resolvedCpuRaw = secondaryQuery
       ? resolvePromQueryTemplate(secondaryQuery, namespace, timeWindow, scope, selectedNode)
       : '';
+    const resolvedCpu = resolvedCpuRaw ? scopePromqlToCluster(resolvedCpuRaw, clusterId) : '';
     const [memRes, cpuRes] = await Promise.all([
       fetchPromInstant(resolvedQuery, signal),
       resolvedCpu ? fetchPromInstant(resolvedCpu, signal) : Promise.resolve({ entries: [], error: undefined }),

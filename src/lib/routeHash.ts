@@ -1,4 +1,4 @@
-export type RouteTab = 'overview' | 'chat' | 'cluster' | 'approvals';
+export type RouteTab = 'overview' | 'alerts' | 'metrics' | 'chat' | 'cluster' | 'approvals' | 'security';
 
 export interface ParsedRoute {
   tab: RouteTab;
@@ -11,8 +11,11 @@ export function parseRouteFromHash(rawHash: string): ParsedRoute {
   const trimmed = withoutQuery.replace(/\/+$/, '');
 
   if (!trimmed || trimmed === 'overview') return { tab: 'overview' };
+  if (trimmed === 'alerts') return { tab: 'alerts' };
+  if (trimmed === 'metrics') return { tab: 'metrics' };
   if (trimmed === 'approvals') return { tab: 'approvals' };
   if (trimmed === 'cluster') return { tab: 'cluster' };
+  if (trimmed === 'security') return { tab: 'security' };
   if (trimmed === 'chat') return { tab: 'chat' };
   if (trimmed.startsWith('chat/')) {
     const rawSegment = trimmed.slice(5);

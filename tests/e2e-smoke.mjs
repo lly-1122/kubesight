@@ -128,8 +128,98 @@ async function mockHandler(route) {
     }
     if (p.startsWith('/dispatcher/events/archive')) return json(route, { ok: true, range: '24h', count: ARCHIVE_EVENTS.length, events: ARCHIVE_EVENTS });
     if (p === '/dispatcher/alerts') return json(route, { alerts: [], cooldown_seconds: 300 });
+    if (p === '/dispatcher/am/alerts') {
+      return json(route, {
+        ok: true,
+        alerts: [{
+          fingerprint: 'fp-e2e-1',
+          alertname: 'DemoBusinessFiring',
+          severity: 'warning',
+          cluster: 'main',
+          namespace: 'biz-test',
+          pod: 'demo-biz-7d9',
+          service: 'demo-biz',
+          state: 'active',
+          silencedBy: [],
+          inhibitedBy: [],
+          startsAt: iso(now - 3600000),
+          updatedAt: iso(now - 60000),
+          endsAt: iso(now + 300000),
+          summary: 'Demo business alert summary for e2e check',
+          description: 'Container restarts detected',
+          labels: { alertname: 'DemoBusinessFiring', severity: 'warning', namespace: 'biz-test', pod: 'demo-biz-7d9' },
+          annotations: { summary: 'Demo business alert summary for e2e check' },
+          promql: 'kube_pod_container_status_restarts_total > 0',
+          claimedBy: '',
+          claimedAt: null,
+          ackedBy: '',
+          ackedAt: null,
+          timeline: [],
+        }],
+      });
+    }
+    if (p === '/dispatcher/am/silences') return json(route, { ok: true, silences: [] });
+    if (p === '/dispatcher/channels') return json(route, { ok: true, channels: [], envTelegramConfigured: false });
+    if (p === '/dispatcher/channels/logs') return json(route, { ok: true, logs: [], stats24h: { total: 0, ok: 0, fail: 0 } });
+    if (p === '/dispatcher/templates') {
+      return json(route, {
+        ok: true,
+        templates: [
+          { id: 'tpl-dingtalk-card', name: '钉钉 ActionCard 告警', channelType: 'dingtalk', format: 'ActionCard', title: '【{{severity_cn}}】{{alertname}}', body: '{{summary}}', builtin: true, enabled: true },
+        ],
+      });
+    }
     if (p.startsWith('/dispatcher/drill')) return json(route, { ok: true, pods: [] });
+    if (p.startsWith('/prom/api/v1/label/')) return json(route, { status: 'success', data: ['up', 'node_cpu_seconds_total', 'container_cpu_usage_seconds_total'] });
     if (p.startsWith('/guard/')) return json(route, { ok: true, mode: 'standard', remainingSeconds: 0, limits: {} });
+    if (p === '/aegis/status') {
+      return json(route, {
+        installed: true,
+        running: false,
+        healthy: false,
+        version: null,
+        startedAt: null,
+        memoryMiB: 0,
+        cpuPercent: 0,
+        port: 5200,
+        bootstrapped: null,
+        dataDir: '/opt/aegisops-data',
+        transition: null,
+        lastError: null,
+        tokenConfigured: true,
+        eventStats: { total: 1, pending: 1, triaged: 0, highOrCritical: 1, confirmedAttacks: 0, lastScanAt: iso(now - 30000) },
+      });
+    }
+    if (p === '/aegis/events') {
+      return json(route, {
+        ok: true,
+        events: [{
+          id: 'sec-e2e-1',
+          fingerprint: 'fp-e2e',
+          ruleId: 'sqli_probe',
+          attackType: 'sqli',
+          title: '【演练】SQL 注入探测',
+          severity: 'high',
+          mitreTactic: 'TA0001 / T1190',
+          srcIp: '203.0.113.45',
+          target: '/api/orders',
+          sourcePod: 'demo-business/web',
+          hits: 14,
+          samples: ['GET /api/orders?id=1%27%20OR%201=1--'],
+          suggestion: '核查业务接口并在网关限流',
+          simulated: true,
+          status: 'pending',
+          firstSeen: iso(now - 60000),
+          lastSeen: iso(now - 30000),
+          triage: null,
+          aegisSessionId: null,
+          aegisCaseId: null,
+        }],
+        stats: { total: 1, pending: 1, triaged: 0, highOrCritical: 1, confirmedAttacks: 0, lastScanAt: iso(now - 30000) },
+      });
+    }
+    if (p === '/aegis/cases') return json(route, { ok: true, engineRunning: false, cases: [] });
+    if (p.startsWith('/aegis/')) return json(route, { ok: true });
     if (p.startsWith('/headlamp/clusters/main')) {
       const sub = p.slice('/headlamp/clusters/main'.length) || '/';
       const list = headlampList(sub);
@@ -155,7 +245,7 @@ async function newPage(browser, viewport, routeExtra) {
     const u = route.request().url();
     const p = new URL(u).pathname;
     if (/^https?:/.test(u) && !u.includes(new URL(BASE).host) && /fonts\.googleapis|fonts\.gstatic|\.(woff2?|ttf|otf)(\?|$)/.test(u)) { extFonts.push(u); return route.abort(); }
-    if (['/auth/', '/api/', '/prom/', '/dispatcher/', '/guard/', '/headlamp/'].some((x) => p.startsWith(x)) || p === '/auth/status') {
+    if (['/auth/', '/api/', '/prom/', '/dispatcher/', '/guard/', '/headlamp/', '/aegis/'].some((x) => p.startsWith(x)) || p === '/auth/status') {
       return routeExtra ? routeExtra(route, p) : mockHandler(route);
     }
     return route.continue();
@@ -175,7 +265,15 @@ const documentMetrics = (page) => page.evaluate(() => ({
 async function run() {
   console.log(`\n=== KubeSight E2E smoke ===\n  target: ${BASE}\n  screenshots: ${SHOT_DIR}\n`);
   const browser = await chromium.launch(launchOptions());
-  const pages = [['/#/overview', 'overview'], ['/#/chat', 'chat'], ['/#/cluster', 'cluster'], ['/#/approvals', 'approvals']];
+  const pages = [
+    ['/#/overview', 'overview'],
+    ['/#/alerts', 'alerts'],
+    ['/#/metrics', 'metrics'],
+    ['/#/chat', 'chat'],
+    ['/#/cluster', 'cluster'],
+    ['/#/approvals', 'approvals'],
+    ['/#/security', 'security'],
+  ];
 
   for (const vp of VIEWPORTS) {
     // ---- 渲染/错误/溢出/字体（四页） ----
@@ -403,6 +501,138 @@ async function run() {
     } catch (e) {
       record('timeout', '接口挂起 8s 超时恢复 + 轮询不卡死', false, e.message);
     } finally { await ctx.close(); }
+  }
+
+  // ---- 指标查询台稀疏 topk 悬停对齐与无残影回归（折线图 / 柱状图真实鼠标轨迹） ----
+  {
+    const vp = VIEWPORTS[0];
+    const baseSec = Math.floor(now / 1000);
+    const fullPts = (offset) => Array.from({ length: 40 }, (_, idx) => [baseSec - (39 - idx) * 60, String((0.006 + offset + (idx % 3) * 0.001).toFixed(4))]);
+    const rightOnlyPts = (offset) => Array.from({ length: 3 }, (_, idx) => [baseSec - (2 - idx) * 60, String((0.005 + offset).toFixed(4))]);
+    const { ctx, page, errs } = await newPage(browser, vp, async (route, p) => {
+      if (p === '/prom/api/v1/query_range') {
+        return json(route, {
+          status: 'success',
+          data: {
+            result: [
+              { metric: { pod: 'frontend-a' }, values: fullPts(0.004) },
+              { metric: { pod: 'currency-b' }, values: fullPts(0.002) },
+              { metric: { pod: 'checkout-c' }, values: fullPts(0.001) },
+              { metric: { pod: 'transient-d' }, values: rightOnlyPts(0.0005) },
+              { metric: { pod: 'transient-e' }, values: rightOnlyPts(0.0002) },
+            ],
+          },
+        });
+      }
+      return mockHandler(route);
+    });
+    try {
+      await page.goto(BASE + '/#/metrics', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(2000);
+
+      const svg = page.locator('[data-testid="explorer-chart-svg"]').first();
+      await svg.scrollIntoViewIfNeeded();
+      const box = await svg.boundingBox();
+      let alignOk = false;
+      let detail = '';
+      if (box) {
+        const leftMouseX = box.x + box.width * 0.3;
+        const rightMouseX = box.x + box.width * 0.96;
+        const midY = box.y + box.height * 0.5;
+
+        // 1) Line mode: left has 3 aligned dots, right has 5 aligned dots (no frozen dots!)
+        await page.mouse.move(leftMouseX, midY);
+        await page.waitForTimeout(200);
+        const lineLeft = await page.evaluate(() => {
+          const line = document.querySelector('[data-testid="explorer-crosshair"]');
+          const dots = [...document.querySelectorAll('[data-testid="explorer-hover-dot"]')];
+          const lx = line ? Number(line.getAttribute('x1')) : -1;
+          const lineRect = line ? line.getBoundingClientRect() : null;
+          const allAligned = dots.length > 0 && dots.every((d) => Math.abs(Number(d.getAttribute('cx')) - lx) < 0.5);
+          return { lx, dotCount: dots.length, allAligned, lineClientX: lineRect ? lineRect.left : -1 };
+        });
+
+        await page.mouse.move(rightMouseX, midY);
+        await page.waitForTimeout(200);
+        const lineRight = await page.evaluate(() => {
+          const line = document.querySelector('[data-testid="explorer-crosshair"]');
+          const dots = [...document.querySelectorAll('[data-testid="explorer-hover-dot"]')];
+          const lx = line ? Number(line.getAttribute('x1')) : -1;
+          const lineRect = line ? line.getBoundingClientRect() : null;
+          const allAligned = dots.length > 0 && dots.every((d) => Math.abs(Number(d.getAttribute('cx')) - lx) < 0.5);
+          return { lx, dotCount: dots.length, allAligned, lineClientX: lineRect ? lineRect.left : -1 };
+        });
+
+        // 2) Stacked bar mode: crosshair tracks cursor & tooltip shows 合计 + exact series count
+        await page.getByRole('button', { name: '柱状图' }).click();
+        await page.waitForTimeout(250);
+        await page.mouse.move(leftMouseX, midY);
+        await page.waitForTimeout(200);
+        await page.screenshot({ path: path.join(SHOT_DIR, 'metrics_hover_left.png') });
+        const barLeft = await page.evaluate(() => {
+          const tip = document.querySelector('[data-testid="explorer-tooltip"]');
+          const rows = tip ? tip.querySelectorAll('.justify-between.gap-2').length - 1 : 0;
+          const hasTotal = tip ? tip.textContent.includes('合计') : false;
+          return { rows, hasTotal };
+        });
+        await page.mouse.move(rightMouseX, midY);
+        await page.waitForTimeout(200);
+        await page.screenshot({ path: path.join(SHOT_DIR, 'metrics_hover_right.png') });
+        const barRight = await page.evaluate(() => {
+          const tip = document.querySelector('[data-testid="explorer-tooltip"]');
+          const rows = tip ? tip.querySelectorAll('.justify-between.gap-2').length - 1 : 0;
+          const hasTotal = tip ? tip.textContent.includes('合计') : false;
+          return { rows, hasTotal };
+        });
+
+        const leftCursorErr = Math.abs(lineLeft.lineClientX - leftMouseX);
+        const rightCursorErr = Math.abs(lineRight.lineClientX - rightMouseX);
+        alignOk =
+          lineLeft.allAligned &&
+          lineRight.allAligned &&
+          lineLeft.dotCount === 3 &&
+          lineRight.dotCount === 5 &&
+          barLeft.hasTotal &&
+          barLeft.rows === 3 &&
+          barRight.hasTotal &&
+          barRight.rows === 5 &&
+          leftCursorErr < 25 &&
+          rightCursorErr < 25 &&
+          errs.length === 0;
+        detail = `line(L=${lineLeft.dotCount}/err=${leftCursorErr.toFixed(1)}px, R=${lineRight.dotCount}/err=${rightCursorErr.toFixed(1)}px), bar(L=${barLeft.rows}, R=${barRight.rows})`;
+      }
+      record('metrics-hover', '稀疏topk柱状图悬停精准对齐且无右侧滞留圆点', alignOk, detail);
+    } catch (e) {
+      record('metrics-hover', '稀疏topk柱状图悬停精准对齐且无右侧滞留圆点', false, e.message);
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  // ---- 告警中心交互 + 多渠道弹窗 + 指挥大屏全流程实测 ----
+  {
+    const vp = VIEWPORTS[0];
+    const { ctx, page, errs } = await newPage(browser, vp);
+    try {
+      await page.goto(BASE + '/#/alerts', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(1800);
+      await page.getByRole('button', { name: '新建通知路径' }).click();
+      await page.waitForTimeout(300);
+      const modalVisible = (await page.getByText('新建多渠道告警路径').count()) > 0;
+      await page.getByRole('button', { name: '取消' }).click();
+      await page.waitForTimeout(200);
+
+      await page.getByRole('button', { name: '监控指挥大屏' }).click();
+      await page.waitForTimeout(500);
+      const ccVisible = (await page.getByText('KubeSight 监控指挥中心').count()) > 0 && (await page.getByText('综合健康度').count()) > 0;
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(200);
+      record('alerts-flow', '告警中心新建路径弹窗与监控指挥大屏交互正常', modalVisible && ccVisible && errs.length === 0, `modal=${modalVisible}, cc=${ccVisible}, errs=${errs.length}`);
+    } catch (e) {
+      record('alerts-flow', '告警中心新建路径弹窗与监控指挥大屏交互正常', false, e.message);
+    } finally {
+      await ctx.close();
+    }
   }
 
   await browser.close();

@@ -1,0 +1,28 @@
+# KubeSight -> 宿主机 AegisOps 桥接服务的集群内 Service / Endpoints 映射
+# 默认指向 k3s 宿主机 CNI 网桥 10.42.0.1:5209（仅集群内网可达，绝不暴露到外部局域网）
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubesight-aegis-bridge
+  namespace: kagent
+  labels:
+    app: kubesight-aegis-bridge
+spec:
+  ports:
+    - name: http
+      protocol: TCP
+      port: 5209
+      targetPort: 5209
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: kubesight-aegis-bridge
+  namespace: kagent
+subsets:
+  - addresses:
+      - ip: 10.42.0.1
+    ports:
+      - name: http
+        port: 5209
+        protocol: TCP

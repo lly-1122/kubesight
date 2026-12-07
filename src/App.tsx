@@ -2,6 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, RefreshCw, ShieldAlert } from 'lucide-react';
 import { BRAND, SYSTEM_NOISE_ALERTS } from '@/config/brand';
 import {
+  DEFAULT_CLUSTER_ID,
+  fetchAvailableClusters,
+  loadSavedClusterId,
+  saveClusterId,
+  type ClusterInfo,
+} from '@/lib/clusterRegistry';
+import {
   fetchAuthStatus,
   installAuth401Interceptor,
   logoutSession,
@@ -48,18 +55,34 @@ import type {
   TimeRangeMinutes,
 } from '@/types/kagent';
 import {
+  fetchAmAlerts,
+  fetchAmSilences,
+  fetchDeliveryLogs,
+  type DeliveryLogItem,
+  type DeliveryStats24h,
+  type EnrichedAmAlert,
+} from '@/lib/alertsApi';
+import {
   ApprovalsPage,
   type PendingInboxItem,
   type ReceiptHistoryItem,
 } from './components/ApprovalsPage';
+import { AlertsCenterPage } from './components/AlertsCenterPage';
 import { ChatWorkspace } from './components/ChatWorkspace';
+import {
+  ClusterOnboardingModal,
+  type ClusterModalTab,
+} from './components/ClusterOnboardingModal';
 import { ClusterResourcesPage } from './components/ClusterResourcesPage';
+import { CommandCenterOverlay } from './components/CommandCenterOverlay';
 import { CommandPalette } from './components/CommandPalette';
 import { FaultDrillModal } from './components/FaultDrillModal';
 import { LiveToastStack } from './components/LiveToastStack';
 import { LoginPage } from './components/LoginPage';
+import { MetricsExplorerPage } from './components/MetricsExplorerPage';
 import { ModelConfigModal } from './components/ModelConfigModal';
 import { OverviewPage } from './components/OverviewPage';
+import { SecurityOpsPage } from './components/SecurityOpsPage';
 import { SideNav, type NavTab } from './components/SideNav';
 import { SubagentModal } from './components/SubagentModal';
 
@@ -143,6 +166,10 @@ function AuthenticatedApp({
   );
 
   const [activeTab, setActiveTab] = useState<NavTab>(initialRoute.tab);
+  const [clusters, setClusters] = useState<ClusterInfo[]>([
+    { id: DEFAULT_CLUSTER_ID, label: DEFAULT_CLUSTER_ID, source: 'incluster' },
+  ]);
+  const [activeCluster, setActiveCluster] = useState<string>(() => loadSavedClusterId());
   const [agents, setAgents] = useState<AgentResponse[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [telemetry, setTelemetry] = useState<ClusterTelemetry>(EMPTY_TELEMETRY);
@@ -165,6 +192,21 @@ function AuthenticatedApp({
   const [cmdOpen, setCmdOpen] = useState(false);
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [drillModalOpen, setDrillModalOpen] = useState(false);
+  const [clusterModalOpen, setClusterModalOpen] = useState(false);
+  const [clusterModalTab, setClusterModalTab] = useState<ClusterModalTab>('add');
+  const [commandCenterOpen, setCommandCenterOpen] = useState(false);
+  const [ccAlerts, setCcAlerts] = useState<EnrichedAmAlert[]>([]);
+  const [ccActiveSilences, setCcActiveSilences] = useState(0);
+  const [ccDeliveryLogs, setCcDeliveryLogs] = useState<DeliveryLogItem[]>([]);
+  const [ccDeliveryStats, setCcDeliveryStats] = useState<DeliveryStats24h>({
+    total: 0,
+    ok: 0,
+    fail: 0,
+  });
+  const [metricsDeepLink, setMetricsDeepLink] = useState<{ query: string; nonce: number }>({
+    query: '',
+    nonce: 0,
+  });
   const [clusterDeepLink, setClusterDeepLink] = useState<{ path?: string; nonce: number }>({
     nonce: 0,
   });
@@ -178,6 +220,7 @@ function AuthenticatedApp({
 
   const [sessionIndex, setSessionIndex] = useState<Record<string, SessionIndexEntry>>({});
   const [liveToasts, setLiveToasts] = useState<LiveToastItem[]>([]);
+  const [securityPendingCount, setSecurityPendingCount] = useState(0);
 
   const seenApprovalIdsRef = useRef<Set<string>>(new Set());
   const baselineApprovalsDoneRef = useRef(false);
@@ -189,8 +232,10 @@ function AuthenticatedApp({
   const activeSessionIdRef = useRef<string | null>(null);
   const timeWindowRef = useRef<TimeRangeMinutes>(60);
   const nodeFilterRef = useRef<string>('ALL');
+  const activeClusterRef = useRef<string>(activeCluster);
   const telemetryNodesRef = useRef<ClusterTelemetry['nodes']>([]);
   const rangeReqIdRef = useRef(0);
+  const clusterSwitchReqIdRef = useRef(0);
   const agentsRef = useRef<AgentResponse[]>([]);
   const sessionsRef = useRef<Session[]>([]);
   const loadReqIdRef = useRef(0);
@@ -228,6 +273,33 @@ function AuthenticatedApp({
   }, [isStreaming]);
 
   useEffect(() => {
+    if (!commandCenterOpen) return;
+    let active = true;
+    const sync = async () => {
+      const [a, s, l] = await Promise.all([
+        fetchAmAlerts(),
+        fetchAmSilences(),
+        fetchDeliveryLogs(60),
+      ]);
+      if (!active) return;
+      if (a.ok) setCcAlerts(a.alerts);
+      if (s.ok) {
+        setCcActiveSilences(s.silences.filter((it) => it.status?.state === 'active').length);
+      }
+      if (l.ok) {
+        setCcDeliveryLogs(l.logs);
+        setCcDeliveryStats(l.stats24h);
+      }
+    };
+    void sync();
+    const timer = window.setInterval(() => void sync(), 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [commandCenterOpen]);
+
+  useEffect(() => {
     sessionIndexRef.current = sessionIndex;
   }, [sessionIndex]);
 
@@ -255,23 +327,59 @@ function AuthenticatedApp({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const refreshRangeForScope = useCallback((win: TimeRangeMinutes, targetNodeName: string) => {
-    const reqId = ++rangeReqIdRef.current;
-    const nodes = telemetryNodesRef.current;
-    const matchedNode =
-      targetNodeName !== 'ALL'
-        ? nodes.find((n) => n.nodeName === targetNodeName) ?? {
-            nodeName: targetNodeName,
-            internalIP: '',
-            instance: '',
-          }
-        : null;
-    const includePeak = !matchedNode && nodes.length >= 2;
-    void fetchTelemetryRange(win, matchedNode, includePeak).then((next) => {
-      if (rangeReqIdRef.current === reqId) {
-        setRangeSeries(next);
-      }
-    });
+  const refreshRangeForScope = useCallback(
+    (win: TimeRangeMinutes, targetNodeName: string, targetCluster?: string) => {
+      const reqId = ++rangeReqIdRef.current;
+      const cid = targetCluster ?? activeClusterRef.current;
+      const nodes = telemetryNodesRef.current;
+      const matchedNode =
+        targetNodeName !== 'ALL'
+          ? nodes.find((n) => n.nodeName === targetNodeName) ?? {
+              nodeName: targetNodeName,
+              internalIP: '',
+              instance: '',
+            }
+          : null;
+      const includePeak = !matchedNode && nodes.length >= 2;
+      void fetchTelemetryRange(win, matchedNode, includePeak, cid).then((next) => {
+        if (rangeReqIdRef.current === reqId) {
+          setRangeSeries(next);
+        }
+      });
+    },
+    [],
+  );
+
+  const handleChangeCluster = useCallback((nextClusterId: string) => {
+    const cid = (nextClusterId || DEFAULT_CLUSTER_ID).trim() || DEFAULT_CLUSTER_ID;
+    if (cid === activeClusterRef.current) return;
+    activeClusterRef.current = cid;
+    setActiveCluster(cid);
+    saveClusterId(cid);
+    setNodeFilter('ALL');
+    nodeFilterRef.current = 'ALL';
+    telemetryNodesRef.current = [];
+    const reqId = ++clusterSwitchReqIdRef.current;
+    setRefreshing(true);
+    void fetchClusterTelemetry(cid)
+      .then(async (tel) => {
+        if (clusterSwitchReqIdRef.current !== reqId) return;
+        telemetryNodesRef.current = tel.nodes;
+        setTelemetry(tel);
+        const nextRange = await fetchTelemetryRange(
+          timeWindowRef.current,
+          null,
+          tel.nodes.length >= 2,
+          cid,
+        );
+        if (clusterSwitchReqIdRef.current !== reqId) return;
+        setRangeSeries(nextRange);
+      })
+      .finally(() => {
+        if (clusterSwitchReqIdRef.current === reqId) {
+          setRefreshing(false);
+        }
+      });
   }, []);
 
   const handleChangeTimeWindow = useCallback(
@@ -291,6 +399,31 @@ function AuthenticatedApp({
       refreshRangeForScope(timeWindowRef.current, normalized);
     },
     [refreshRangeForScope],
+  );
+
+  const handleOpenClusterOnboarding = useCallback((tab: ClusterModalTab = 'add') => {
+    setClusterModalTab(tab);
+    setClusterModalOpen(true);
+  }, []);
+
+  const handleClustersChanged = useCallback(
+    (nextActiveCluster?: string) => {
+      void fetchAvailableClusters().then((list) => {
+        setClusters(list);
+        const target =
+          nextActiveCluster && list.some((c) => c.id === nextActiveCluster)
+            ? nextActiveCluster
+            : !list.some((c) => c.id === activeClusterRef.current)
+              ? DEFAULT_CLUSTER_ID
+              : undefined;
+        if (target && target !== activeClusterRef.current) {
+          handleChangeCluster(target);
+        } else {
+          void fetchClusterTelemetry(activeClusterRef.current).then(setTelemetry);
+        }
+      });
+    },
+    [handleChangeCluster],
   );
 
   const indexTasksForSession = useCallback(
@@ -395,22 +528,34 @@ function AuthenticatedApp({
       if (fetchInFlightRef.current && !forceScan) return;
       fetchInFlightRef.current = true;
       try {
+        const curCluster = activeClusterRef.current;
         const curNodeName = nodeFilterRef.current;
         const curNodes = telemetryNodesRef.current;
         const matchedCurNode =
           curNodeName !== 'ALL'
             ? curNodes.find((n) => n.nodeName === curNodeName) ?? null
             : null;
-        const [agList, sessList, tel, range] = await Promise.all([
+        const [agList, sessList, clusterList, tel, range] = await Promise.all([
           listAgents(),
           listSessions(),
-          fetchClusterTelemetry(),
+          fetchAvailableClusters(),
+          fetchClusterTelemetry(curCluster),
           fetchTelemetryRange(
             timeWindowRef.current,
             matchedCurNode,
             !matchedCurNode && curNodes.length >= 2,
+            curCluster,
           ),
         ]);
+        setClusters(clusterList);
+        if (
+          clusterList.length > 0 &&
+          !clusterList.some((c) => c.id === activeClusterRef.current)
+        ) {
+          activeClusterRef.current = DEFAULT_CLUSTER_ID;
+          setActiveCluster(DEFAULT_CLUSTER_ID);
+          saveClusterId(DEFAULT_CLUSTER_ID);
+        }
         const agentOrder: Record<string, number> = {
           'sre-orchestrator': 0,
           'auto-ops-agent': 1,
@@ -872,7 +1017,7 @@ function AuthenticatedApp({
               indexTasksForSession(subSess.id, subSess.updated_at, subFresh);
             }
           }
-          void fetchClusterTelemetry().then(setTelemetry);
+          void fetchClusterTelemetry(activeClusterRef.current).then(setTelemetry);
         } catch {
           // ignore
         }
@@ -1080,7 +1225,12 @@ function AuthenticatedApp({
         onToggleTheme={handleToggleTheme}
         pendingApprovalCount={pendingInboxItems.length}
         activeAlertCount={activeAlertCount}
+        securityPendingCount={securityPendingCount}
         clusterOnline={agents.some((a) => a.deploymentReady)}
+        clusters={clusters}
+        activeCluster={activeCluster}
+        onChangeCluster={handleChangeCluster}
+        onOpenClusterOnboarding={handleOpenClusterOnboarding}
         refreshing={refreshing}
         activeModelLabel={activeModelLabel}
         authUsername={authUsername}
@@ -1113,6 +1263,10 @@ function AuthenticatedApp({
         {activeTab === 'overview' && (
           <div className="min-h-0 flex-1 overflow-y-auto">
             <OverviewPage
+              clusterId={activeCluster}
+              clusters={clusters}
+              onChangeCluster={handleChangeCluster}
+              onOpenClusterOnboarding={handleOpenClusterOnboarding}
               agents={agents}
               sessions={sessions}
               telemetry={telemetry}
@@ -1134,6 +1288,36 @@ function AuthenticatedApp({
               onGoToApprovals={() => setActiveTab('approvals')}
               onOpenHeadlamp={handleOpenHeadlamp}
               onOpenFaultDrill={() => setDrillModalOpen(true)}
+              onOpenCommandCenter={() => setCommandCenterOpen(true)}
+            />
+          </div>
+        )}
+
+        {activeTab === 'alerts' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <AlertsCenterPage
+              activeCluster={activeCluster}
+              authUsername={authUsername}
+              onOpenCommandCenter={() => setCommandCenterOpen(true)}
+              onQuickDiagnose={(agName, prompt, title) =>
+                void handleQuickDiagnose(agName, prompt, title)
+              }
+              onOpenInMetricsExplorer={(promql) => {
+                setMetricsDeepLink((prev) => ({ query: promql, nonce: prev.nonce + 1 }));
+                setActiveTab('metrics');
+              }}
+            />
+          </div>
+        )}
+
+        {activeTab === 'metrics' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <MetricsExplorerPage
+              activeCluster={activeCluster}
+              initialQuery={metricsDeepLink}
+              onQuickDiagnose={(agName, prompt, title) =>
+                void handleQuickDiagnose(agName, prompt, title)
+              }
             />
           </div>
         )}
@@ -1198,6 +1382,11 @@ function AuthenticatedApp({
           }
         >
           <ClusterResourcesPage
+            key={activeCluster}
+            clusterId={activeCluster}
+            clusters={clusters}
+            onChangeCluster={handleChangeCluster}
+            onOpenClusterOnboarding={handleOpenClusterOnboarding}
             deepLinkPath={clusterDeepLink.path}
             deepLinkNonce={clusterDeepLink.nonce}
             onDiagnoseResource={(prompt, title, agentName) =>
@@ -1222,6 +1411,17 @@ function AuthenticatedApp({
             />
           </div>
         )}
+
+        {activeTab === 'security' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <SecurityOpsPage
+              onStatsChange={setSecurityPendingCount}
+              onSendToKubeSightAi={(prompt, title, agentName) =>
+                void handleQuickDiagnose(agentName || BRAND.defaultAgentName, prompt, title)
+              }
+            />
+          </div>
+        )}
       </div>
 
       <CommandPalette
@@ -1242,6 +1442,53 @@ function AuthenticatedApp({
         onRefresh={() => void handleManualRefresh()}
         onOpenModelConfig={() => setModelModalOpen(true)}
         onOpenFaultDrill={() => setDrillModalOpen(true)}
+        onOpenClusterOnboarding={() => handleOpenClusterOnboarding('add')}
+        onOpenCommandCenter={() => setCommandCenterOpen(true)}
+      />
+
+      <CommandCenterOverlay
+        open={commandCenterOpen}
+        onClose={() => setCommandCenterOpen(false)}
+        activeCluster={activeCluster}
+        clusters={clusters}
+        onChangeCluster={handleChangeCluster}
+        telemetry={telemetry}
+        rangeSeries={rangeSeries}
+        alerts={ccAlerts}
+        silencesActiveCount={ccActiveSilences}
+        deliveryLogs={ccDeliveryLogs}
+        deliveryStats24h={ccDeliveryStats}
+        refreshing={refreshing}
+        onRefresh={() => {
+          void handleManualRefresh();
+          void Promise.all([fetchAmAlerts(), fetchAmSilences(), fetchDeliveryLogs(60)]).then(
+            ([a, s, l]) => {
+              if (a.ok) setCcAlerts(a.alerts);
+              if (s.ok) {
+                setCcActiveSilences(
+                  s.silences.filter((it) => it.status?.state === 'active').length,
+                );
+              }
+              if (l.ok) {
+                setCcDeliveryLogs(l.logs);
+                setCcDeliveryStats(l.stats24h);
+              }
+            },
+          );
+        }}
+        onInspectAlert={() => {
+          setCommandCenterOpen(false);
+          setActiveTab('alerts');
+        }}
+      />
+
+      <ClusterOnboardingModal
+        open={clusterModalOpen}
+        initialTab={clusterModalTab}
+        activeCluster={activeCluster}
+        onClose={() => setClusterModalOpen(false)}
+        onSelectCluster={handleChangeCluster}
+        onClustersChanged={handleClustersChanged}
       />
 
       <FaultDrillModal

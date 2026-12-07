@@ -228,6 +228,114 @@ class TestMcpGuardCore(unittest.TestCase):
         self.assertEqual(len(gs._calls), 0)
         self.assertEqual(len(gs._failures), 0)
 
+    def test_structured_content_output_cleaned_not_wiped_for_noisy_yaml(self):
+        # Simulate kagent-tools returning a 4500-char Deployment YAML in both content[0].text & structuredContent.output
+        noisy_yaml = (
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: adservice\n  annotations:\n"
+            + "    kubectl.kubernetes.io/last-applied-configuration: |\n"
+            + "      " + ("{\"huge\":\"blob\"}" * 250) + "\n"
+            + "  managedFields:\n"
+            + "    - manager: kubectl\n      operation: Apply\n"
+            + "spec:\n  replicas: 1\n  template:\n    spec:\n      containers:\n      - name: server\n        image: adservice:v0.10.7\n"
+        )
+        self.assertGreater(len(noisy_yaml), 4000)
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "result": {
+                "content": [{"type": "text", "text": noisy_yaml}],
+                "structuredContent": {"output": noisy_yaml},
+            },
+        }
+        out, changed = M.truncate_rpc_payload(rpc, tool_name="k8s_get_resource_yaml")
+        self.assertTrue(changed)
+        sc = out["result"]["structuredContent"]
+        self.assertNotIn("_truncated", sc)
+        self.assertIn("output", sc)
+        self.assertIn("image: adservice:v0.10.7", sc["output"])
+        self.assertNotIn("{\"huge\":\"blob\"}", sc["output"])
+        self.assertNotIn("manager: kubectl", sc["output"])
+
+    def test_prometheus_ssrf_url_strip_and_json_compaction(self):
+        gs = M.GuardState()
+        clean_args, block, fam = gs.sanitize_and_check_call(
+            "s-prom",
+            "prometheus_query_tool",
+            {"query": "up", "prometheus_url": "http://10.42.0.1:5209/evil"},
+        )
+        self.assertIsNone(block)
+        self.assertNotIn("prometheus_url", clean_args)
+        self.assertEqual(clean_args["query"], "up")
+        self.assertTrue(fam.startswith("prometheus_query_tool|"))
+
+        verbose_prom = json.dumps(
+            {
+                "status": "success",
+                "data": {
+                    "resultType": "vector",
+                    "result": [
+                        {
+                            "metric": {
+                                "__name__": "container_cpu_usage_seconds_total",
+                                "pod": f"svc-{i}",
+                                "namespace": "boutique-prod",
+                                "endpoint": "https-metrics",
+                                "id": f"/kubepods.slice/pod-{i}",
+                                "metrics_path": "/metrics/cadvisor",
+                                "job": "kubelet",
+                                "service": "kube-prom-kubelet",
+                                "image": "us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/frontend:v0.10.7",
+                            },
+                            "value": [1796225961, "0.011804193867879315"],
+                        }
+                        for i in range(12)
+                    ],
+                },
+            },
+            indent=2,
+        )
+        self.assertGreater(len(verbose_prom), 4000)
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "result": {
+                "content": [{"type": "text", "text": verbose_prom}],
+                "structuredContent": {"output": verbose_prom},
+            },
+        }
+        out, changed = M.truncate_rpc_payload(rpc, tool_name="prometheus_query_tool")
+        self.assertTrue(changed)
+        compacted_str = out["result"]["structuredContent"]["output"]
+        self.assertLess(len(compacted_str), 1500)
+        self.assertIn("svc-0", compacted_str)
+        self.assertIn("svc-11", compacted_str)
+        self.assertNotIn("metrics_path", compacted_str)
+
+    def test_summarize_events_preserves_timestamps_and_sorts_newest_first(self):
+        items = [
+            {
+                "type": "Warning",
+                "reason": "Unhealthy",
+                "involvedObject": {"kind": "Pod", "name": "old-pod"},
+                "message": "startup probe timeout",
+                "count": 1,
+                "lastTimestamp": "2026-12-02T15:00:00Z",
+            },
+            {
+                "type": "Warning",
+                "reason": "OOMKilled",
+                "involvedObject": {"kind": "Pod", "name": "live-pod"},
+                "message": "container oom killed",
+                "count": 3,
+                "lastTimestamp": "2026-12-02T15:30:00Z",
+            },
+        ]
+        body, meta = M.summarize_events(json.dumps(items), 1000)
+        self.assertIsNotNone(body)
+        self.assertIn("[2026-12-02T15:30:00Z]", body)
+        self.assertIn("[2026-12-02T15:00:00Z]", body)
+        self.assertLess(body.index("live-pod"), body.index("old-pod"))
+
 
 class TestMcpGuardHttpProxy(unittest.TestCase):
     def setUp(self):

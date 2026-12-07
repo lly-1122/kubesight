@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DEFAULT_CLUSTER_ID, type ClusterInfo } from '@/lib/clusterRegistry';
 import { copyToClipboard } from '@/lib/clipboard';
 import {
   fetchClusterResources,
@@ -76,6 +77,10 @@ interface InspectedResource {
 }
 
 interface ClusterResourcesPageProps {
+  clusterId?: string;
+  clusters?: ClusterInfo[];
+  onChangeCluster?: (clusterId: string) => void;
+  onOpenClusterOnboarding?: (tab?: 'list' | 'add') => void;
   deepLinkPath?: string;
   deepLinkNonce?: number;
   onDiagnoseResource: (prompt: string, title: string, agentName?: string) => void;
@@ -108,6 +113,10 @@ function formatBytesSize(bytes: number): string {
 }
 
 export function ClusterResourcesPage({
+  clusterId = DEFAULT_CLUSTER_ID,
+  clusters = [],
+  onChangeCluster,
+  onOpenClusterOnboarding,
   deepLinkPath,
   deepLinkNonce = 0,
   onDiagnoseResource,
@@ -275,13 +284,13 @@ export function ClusterResourcesPage({
   );
 
   // Initial load + 15s silent background polling (zero white flash)
-  // 页面隐藏时暂停轮询；组件卸载/切页时 abort 在途请求；单次请求另带 10s 超时（见 fetchK8sList）。
+  // 页面隐藏时暂停轮询；组件卸载/切页/切集群时 abort 在途请求；单次请求另带 10s 超时（见 fetchK8sList）。
   useEffect(() => {
     let active = true;
     const ctrl = new AbortController();
     const pull = async () => {
       try {
-        const next = await fetchClusterResources(ctrl.signal);
+        const next = await fetchClusterResources(ctrl.signal, clusterId);
         if (!active) return;
         setSnapshot(next);
         setLoading(false);
@@ -303,7 +312,7 @@ export function ClusterResourcesPage({
       ctrl.abort();
       window.clearInterval(timer);
     };
-  }, []);
+  }, [clusterId]);
 
   // React to deep-links coming from OverviewPage / ChatWorkspace (once per nonce)
   useEffect(() => {
@@ -332,7 +341,7 @@ export function ClusterResourcesPage({
 
   const handleManualRefresh = () => {
     setRefreshing(true);
-    void fetchClusterResources()
+    void fetchClusterResources(undefined, clusterId)
       .then((next) => {
         setSnapshot(next);
         setLoading(false);
@@ -846,6 +855,31 @@ export function ClusterResourcesPage({
             {/* Row 2: 筛选工具栏（全宽：左筛选 / 右操作，单行对齐） */}
             <div className="flex w-full flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 flex-1 items-center gap-2">
+              {clusters.length > 1 && onChangeCluster && (
+                <select
+                  aria-label="切换 Kubernetes 集群"
+                  value={clusterId}
+                  onChange={(e) => onChangeCluster(e.target.value)}
+                  className="h-10 rounded-lg border border-chart-1/50 bg-info-soft px-3 font-mono text-sm font-medium text-info-ink focus:border-chart-1 focus:outline-none"
+                >
+                  {clusters.map((c) => (
+                    <option key={c.id} value={c.id} className="bg-surface text-ink">
+                      集群: {c.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {onOpenClusterOnboarding && (
+                <button
+                  type="button"
+                  onClick={() => onOpenClusterOnboarding('add')}
+                  title="接入新的 Kubernetes 集群或管理已有集群"
+                  className="ks-tap inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-3 text-sm font-medium text-ink transition-colors hover:border-chart-1 hover:bg-chip"
+                >
+                  <Plus className="h-4 w-4 text-chart-1" />
+                  <span>接入集群</span>
+                </button>
+              )}
               {subTab !== 'nodes' && subTab !== 'namespaces' && (
                 <select
                   aria-label="筛选命名空间"
@@ -1574,7 +1608,8 @@ export function ClusterResourcesPage({
                       liveInspected.kind === 'Deployment' ||
                       liveInspected.kind === 'StatefulSet') && (
                       <WorkloadMetricsCard
-                        key={`${liveInspected.kind}/${liveInspected.namespace}/${liveInspected.name}`}
+                        key={`${clusterId}/${liveInspected.kind}/${liveInspected.namespace}/${liveInspected.name}`}
+                        clusterId={clusterId}
                         kind={liveInspected.kind}
                         namespace={liveInspected.namespace}
                         name={liveInspected.name}
@@ -1689,7 +1724,8 @@ export function ClusterResourcesPage({
                 </div>
               ) : drawerTab === 'logs' && liveInspected.kind === 'Pod' && liveInspected.namespace ? (
                 <PodLogsDrawerTab
-                  key={`${liveInspected.namespace}/${liveInspected.name}`}
+                  key={`${clusterId}/${liveInspected.namespace}/${liveInspected.name}`}
+                  clusterId={clusterId}
                   namespace={liveInspected.namespace}
                   podName={liveInspected.name}
                   containers={liveInspected.podRow?.containers || []}

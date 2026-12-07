@@ -1,6 +1,10 @@
+import { DEFAULT_CLUSTER_ID } from './clusterRegistry.ts';
 import { formatK8sLogError } from './logTools.ts';
 
-const K8S_PROXY_BASE = '/headlamp/clusters/main';
+export function getK8sProxyBase(clusterId: string = DEFAULT_CLUSTER_ID): string {
+  const safe = encodeURIComponent((clusterId || DEFAULT_CLUSTER_ID).trim() || DEFAULT_CLUSTER_ID);
+  return `/headlamp/clusters/${safe}`;
+}
 
 /** 合并「组件取消信号」与「单次请求超时信号」，任一触发即中止；避免传入 cancel signal 时丢掉超时保护。 */
 function resolveSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
@@ -764,8 +768,9 @@ export function parseClusterDeepLink(path?: string): ClusterDeepLinkTarget {
 async function fetchK8sList(
   apiPath: string,
   signal?: AbortSignal,
+  clusterId: string = DEFAULT_CLUSTER_ID,
 ): Promise<K8sRawResource[]> {
-  const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, {
+  const res = await fetch(`${getK8sProxyBase(clusterId)}${apiPath}`, {
     cache: 'no-store',
     signal: resolveSignal(signal, 10_000),
   });
@@ -779,7 +784,10 @@ async function fetchK8sList(
     : [];
 }
 
-export async function fetchClusterResources(signal?: AbortSignal): Promise<ClusterResourcesSnapshot> {
+export async function fetchClusterResources(
+  signal?: AbortSignal,
+  clusterId: string = DEFAULT_CLUSTER_ID,
+): Promise<ClusterResourcesSnapshot> {
   const [
     podsRes,
     deploysRes,
@@ -793,17 +801,17 @@ export async function fetchClusterResources(signal?: AbortSignal): Promise<Clust
     eventsRes,
     nsRes,
   ] = await Promise.allSettled([
-    fetchK8sList('/api/v1/pods', signal),
-    fetchK8sList('/apis/apps/v1/deployments', signal),
-    fetchK8sList('/apis/apps/v1/statefulsets', signal),
-    fetchK8sList('/apis/batch/v1/cronjobs', signal),
-    fetchK8sList('/api/v1/persistentvolumeclaims', signal),
-    fetchK8sList('/api/v1/configmaps', signal),
-    fetchK8sList('/api/v1/nodes', signal),
-    fetchK8sList('/api/v1/services', signal),
-    fetchK8sList('/apis/networking.k8s.io/v1/ingresses', signal),
-    fetchK8sList('/api/v1/events', signal),
-    fetchK8sList('/api/v1/namespaces', signal),
+    fetchK8sList('/api/v1/pods', signal, clusterId),
+    fetchK8sList('/apis/apps/v1/deployments', signal, clusterId),
+    fetchK8sList('/apis/apps/v1/statefulsets', signal, clusterId),
+    fetchK8sList('/apis/batch/v1/cronjobs', signal, clusterId),
+    fetchK8sList('/api/v1/persistentvolumeclaims', signal, clusterId),
+    fetchK8sList('/api/v1/configmaps', signal, clusterId),
+    fetchK8sList('/api/v1/nodes', signal, clusterId),
+    fetchK8sList('/api/v1/services', signal, clusterId),
+    fetchK8sList('/apis/networking.k8s.io/v1/ingresses', signal, clusterId),
+    fetchK8sList('/api/v1/events', signal, clusterId),
+    fetchK8sList('/api/v1/namespaces', signal, clusterId),
   ]);
 
   const settledGroups: Array<[string, PromiseSettledResult<K8sRawResource[]>]> = [
@@ -838,7 +846,7 @@ export async function fetchClusterResources(signal?: AbortSignal): Promise<Clust
       namespaces: [],
       available: false,
       fetchedAt: Date.now(),
-      error: '无法连接集群资源网关 (/headlamp/clusters/main)，请确认 headlamp 服务处于 Running 状态。',
+      error: `无法连接集群资源网关 (${getK8sProxyBase(clusterId)})，请确认集群在线且 headlamp 服务处于 Running 状态。`,
       degraded,
     };
   }
@@ -938,9 +946,10 @@ export async function fetchClusterResources(signal?: AbortSignal): Promise<Clust
 export async function fetchK8sSingleResource(
   apiPath: string,
   signal?: AbortSignal,
+  clusterId: string = DEFAULT_CLUSTER_ID,
 ): Promise<{ resource: K8sRawResource | null; notFound: boolean; error?: string }> {
   try {
-    const res = await fetch(`${K8S_PROXY_BASE}${apiPath}`, { cache: 'no-store', signal: resolveSignal(signal, 10_000) });
+    const res = await fetch(`${getK8sProxyBase(clusterId)}${apiPath}`, { cache: 'no-store', signal: resolveSignal(signal, 10_000) });
     if (res.status === 404) {
       return { resource: null, notFound: true };
     }
@@ -973,11 +982,12 @@ export async function fetchPodLogs(
   tailLines = 200,
   previous = false,
   signal?: AbortSignal,
+  clusterId: string = DEFAULT_CLUSTER_ID,
 ): Promise<string> {
   const params = new URLSearchParams({ tailLines: String(tailLines) });
   if (container) params.set('container', container);
   if (previous) params.set('previous', 'true');
-  const url = `${K8S_PROXY_BASE}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/log?${params.toString()}`;
+  const url = `${getK8sProxyBase(clusterId)}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(podName)}/log?${params.toString()}`;
   const res = await fetch(url, { cache: 'no-store', signal: resolveSignal(signal, 15_000) });
   const text = await res.text().catch(() => '');
   if (!res.ok) {

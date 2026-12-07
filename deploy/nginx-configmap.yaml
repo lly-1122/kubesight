@@ -47,6 +47,16 @@ data:
         keepalive 16;
     }
 
+    upstream aegis_bridge_backend {
+        server kubesight-aegis-bridge.kagent.svc.cluster.local:5209;
+        keepalive 8;
+    }
+
+    upstream cluster_mgr_backend {
+        server kubesight-cluster-mgr.headlamp.svc.cluster.local:8086;
+        keepalive 8;
+    }
+
     server {
         listen 80;
         server_name _;
@@ -182,6 +192,32 @@ data:
             proxy_set_header Connection "";
             proxy_set_header Host $host;
             proxy_read_timeout 15s;
+        }
+
+        # KubeSight x AegisOps security linkage & one-click lifecycle bridge (strictly auth-gated)
+        location /aegis/ {
+            auth_request /_auth_verify;
+            proxy_pass http://aegis_bridge_backend/aegis/;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_read_timeout 180s;
+            proxy_send_timeout 60s;
+        }
+
+        # KubeSight Multi-Cluster Onboarding & Lifecycle Manager (strictly auth-gated)
+        location /cluster-mgr/ {
+            auth_request /_auth_verify;
+            proxy_pass http://cluster_mgr_backend/cluster-mgr/;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_read_timeout 45s;
+            proxy_send_timeout 30s;
         }
 
         # Headlamp K8s API proxy calls return 401 when unauthenticated so SPA detects session expiry cleanly

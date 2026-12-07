@@ -124,6 +124,9 @@ data:
 
 
     def normalize_resource_family(tool_name: str, args: dict) -> str:
+        if tool_name.startswith("prometheus_"):
+            q = re.sub(r"\s+", " ", str(args.get("query") or "")).strip().lower()[:80]
+            return f"{tool_name}|{q or '*'}"
         raw_type = str(args.get("resource_type") or args.get("kind") or "").strip().lower()
         base_type = raw_type.split(".", 1)[0] if raw_type else ""
         canonical = RESOURCE_ALIASES.get(base_type, base_type or "*")
@@ -157,9 +160,8 @@ data:
 
             if stripped.startswith("kubectl.kubernetes.io/last-applied-configuration:"):
                 out.append(" " * indent + "kubectl.kubernetes.io/last-applied-configuration: \"[omitted]\"\n")
-                # Also skip indented multiline block if block scalar (| or >) or continued lines
-                if stripped.rstrip().endswith(("|", ">", "|-", ">-")):
-                    skip_indent = indent
+                # Skip both block scalars (| / >) and wrapped indented continuation lines
+                skip_indent = indent
                 continue
 
             if stripped.startswith("managedFields:"):
@@ -258,6 +260,7 @@ data:
                             continue
                         meta = it.get("metadata") or {}
                         inv = it.get("involvedObject") or {}
+                        ts = str(it.get("lastTimestamp") or it.get("eventTime") or meta.get("creationTimestamp") or "").strip()
                         events.append({
                             "type": str(it.get("type") or ""),
                             "reason": str(it.get("reason") or ""),
@@ -265,6 +268,7 @@ data:
                             "name": str(meta.get("name") or ""),
                             "message": str(it.get("message") or ""),
                             "count": it.get("count") if isinstance(it.get("count"), int) else 1,
+                            "ts": ts,
                         })
                     return events if events else None
             except Exception:
@@ -275,7 +279,7 @@ data:
             m = tp.search(line)
             if not m:
                 continue
-            events.append({"type": m.group(1), "reason": m.group(2), "obj": m.group(3), "name": "", "message": line.strip(), "count": 1})
+            events.append({"type": m.group(1), "reason": m.group(2), "obj": m.group(3), "name": "", "message": line.strip(), "count": 1, "ts": ""})
         return events if events else None
 
 
@@ -288,6 +292,9 @@ data:
                 base += f" (x{cnt})"
         except Exception:
             pass
+        ts = (e.get("ts") or "").strip()
+        if ts:
+            base += f" [{ts[:20]}]"
         msg = (e.get("message") or "").strip().replace("\n", " ")
         if msg and msg not in base:
             base += " :: " + msg[:200]
@@ -295,7 +302,7 @@ data:
 
 
     def summarize_events(text: str, max_chars: int):
-        """事件优先摘要：Warning/非 Normal 优先，按(对象+reason)去重保留最近一条+次数；剩余预算补 Normal；解析失败返回(None,None)。"""
+        """事件优先摘要：Warning/非 Normal 优先（按最近时间倒序），按(对象+reason)去重保留最近一条+次数；剩余预算补 Normal；解析失败返回(None,None)。"""
         events = _parse_events(text)
         if not events:
             return None, None
@@ -310,11 +317,21 @@ data:
                     prev["count"] = max(int(prev.get("count") or 1), int(e.get("count") or 1))
                 except Exception:
                     pass
-                if e.get("message"):
-                    prev["message"] = e["message"]  # 保留最近一条
+                prev_ts = prev.get("ts") or ""
+                cur_ts = e.get("ts") or ""
+                if cur_ts >= prev_ts:
+                    if cur_ts:
+                        prev["ts"] = cur_ts
+                    if e.get("message"):
+                        prev["message"] = e["message"]  # 保留最近一条
             else:
-                bucket[k] = e
+                bucket[k] = dict(e)
                 (order_w if is_w else order_n).append(k)
+        # Sort warnings newest-first when timestamps are present so live issues surface ahead of stale startup warnings
+        if any(warn[k].get("ts") for k in order_w):
+            order_w = sorted(order_w, key=lambda k: warn[k].get("ts") or "", reverse=True)
+        if any(norm[k].get("ts") for k in order_n):
+            order_n = sorted(order_n, key=lambda k: norm[k].get("ts") or "", reverse=True)
         all_lines = [_fmt_event(warn[k], True) for k in order_w] + [_fmt_event(norm[k], False) for k in order_n]
         out, used = [], 0
         for ln in all_lines:
@@ -327,6 +344,68 @@ data:
             body += f"\n[事件摘要：共 {len(events)} 条，按对象+原因归并为 {len(all_lines)} 类（Warning {len(order_w)} / Normal {len(order_n)}），已保留 {len(out)} 类，其余超预算省略]"
         meta = {"total": len(events), "warn_classes": len(order_w), "normal_classes": len(order_n), "kept": len(out)}
         return body, meta
+
+
+    PROM_NOISY_LABELS = frozenset({
+        "__name__", "id", "metrics_path", "endpoint", "service", "job", "uid",
+        "beta_kubernetes_io_os", "kubernetes_io_hostname", "image",
+    })
+
+
+    def _compact_prom_val(v):
+        if isinstance(v, str):
+            try:
+                f = float(v)
+                if f == int(f) and abs(f) < 1e12:
+                    return str(int(f))
+                return f"{f:.4g}" if abs(f) < 1000 else f"{f:.2f}"
+            except Exception:
+                return v
+        return v
+
+
+    def compact_prometheus_json(text: str):
+        """Compacts verbose Prometheus query JSON by stripping redundant scrape labels and whitespace."""
+        if not isinstance(text, str) or not text.strip().startswith("{"):
+            return None
+        try:
+            obj = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(obj, dict) or obj.get("status") != "success":
+            return None
+        data = obj.get("data")
+        if not isinstance(data, dict) or data.get("resultType") not in ("vector", "matrix"):
+            return None
+        results = data.get("result")
+        if not isinstance(results, list):
+            return None
+        compact_results = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            metric = item.get("metric")
+            if isinstance(metric, dict):
+                trimmed = {k: v for k, v in metric.items() if k not in PROM_NOISY_LABELS}
+                clean_metric = trimmed if trimmed else metric
+            else:
+                clean_metric = metric
+            entry = {"m": clean_metric}
+            if "value" in item and isinstance(item["value"], list) and len(item["value"]) == 2:
+                entry["v"] = _compact_prom_val(item["value"][1])
+            elif "values" in item and isinstance(item["values"], list):
+                vals = item["values"]
+                # Keep up to 12 evenly sampled points for long range matrices to save tokens
+                if len(vals) > 12:
+                    step = max(1, len(vals) // 12)
+                    sampled = vals[::step]
+                    if sampled[-1] != vals[-1]:
+                        sampled.append(vals[-1])
+                    vals = sampled
+                entry["vs"] = [[int(pt[0]), _compact_prom_val(pt[1])] for pt in vals if isinstance(pt, list) and len(pt) == 2]
+            compact_results.append(entry)
+        out_obj = {"status": "success", "resultType": data.get("resultType"), "result": compact_results}
+        return json.dumps(out_obj, ensure_ascii=False, separators=(",", ":"))
 
 
     def is_error_tool_result(rpc_obj: dict) -> bool:
@@ -349,6 +428,33 @@ data:
         return False
 
 
+    def _process_tool_text(orig: str, eff_max: int, lim: dict, tool_name: str = "", log_events: bool = True) -> str:
+        processed = None
+        if tool_name == "k8s_get_events" and len(orig) > eff_max:
+            ev_body, ev_meta = summarize_events(orig, eff_max)
+            if ev_body is not None:
+                processed = ev_body
+                if log_events:
+                    print(
+                        f"[MCP-GUARD] events-summary total={ev_meta['total']} warn_classes={ev_meta['warn_classes']} "
+                        f"normal_classes={ev_meta['normal_classes']} kept={ev_meta['kept']} bytes={len(orig)}->{len(processed)}",
+                        flush=True,
+                    )
+        if processed is None and tool_name in ("prometheus_query_tool", "prometheus_query_range_tool") and len(orig) > 600:
+            compacted = compact_prometheus_json(orig)
+            if compacted is not None:
+                orig = compacted
+        if processed is None:
+            processed = truncate_text(
+                orig,
+                max_chars=eff_max,
+                head_chars=min(lim["head_chars"], eff_max // 2),
+                middle_budget=min(lim["middle_budget"], max(200, eff_max // 4)),
+                tail_chars=min(lim["tail_chars"], eff_max // 2),
+            )
+        return processed
+
+
     def truncate_rpc_payload(rpc_obj: dict, limits: dict | None = None, tool_name: str = "") -> tuple[dict, bool]:
         if not isinstance(rpc_obj, dict):
             return rpc_obj, False
@@ -366,6 +472,7 @@ data:
         total_budget = lim.get("total_budget_chars") or (per_item_max * 2)
         changed = False
         used = 0
+        first_text_pair = None
         content = res.get("content")
         out_res = dict(res)
         if isinstance(content, list):
@@ -388,24 +495,9 @@ data:
                     used += len(note)
                     continue
                 eff_max = max(200, min(per_item_max, remaining))
-                processed = None
-                if tool_name == "k8s_get_events" and len(orig) > eff_max:
-                    ev_body, ev_meta = summarize_events(orig, eff_max)
-                    if ev_body is not None:
-                        processed = ev_body
-                        print(
-                            f"[MCP-GUARD] events-summary total={ev_meta['total']} warn_classes={ev_meta['warn_classes']} "
-                            f"normal_classes={ev_meta['normal_classes']} kept={ev_meta['kept']} bytes={len(orig)}->{len(processed)}",
-                            flush=True,
-                        )
-                if processed is None:
-                    processed = truncate_text(
-                        orig,
-                        max_chars=eff_max,
-                        head_chars=min(lim["head_chars"], eff_max // 2),
-                        middle_budget=min(lim["middle_budget"], max(200, eff_max // 4)),
-                        tail_chars=min(lim["tail_chars"], eff_max // 2),
-                    )
+                processed = _process_tool_text(orig, eff_max, lim, tool_name=tool_name, log_events=True)
+                if first_text_pair is None:
+                    first_text_pair = (orig, processed)
                 if processed != orig:
                     cloned = dict(item)
                     cloned["text"] = processed
@@ -415,21 +507,46 @@ data:
                     new_content.append(item)
                 used += len(processed)
             out_res["content"] = new_content
-        # 封堵 structuredContent 绕过：结构化内容若过大，直接替换为省略占位（否则完全不经过截断）
+        # 处理 structuredContent：
+        # 1) 对 kagent-tools 标准封装 {"output": "..."} 复用与 content 相同的去噪（剥离 managedFields/last-applied-configuration）、
+        #    事件摘要、PromQL 压缩与智能截断逻辑，避免 4136 字符的正常 Deployment YAML 被粗暴清空；
+        # 2) 对其他任意超大结构化对象继续保留硬截断兜底。
         sc = res.get("structuredContent")
         if sc is not None:
-            try:
-                sc_json = json.dumps(sc, ensure_ascii=False)
-            except Exception as exc:
-                sc_json = str(sc)
-                print(f"[MCP-GUARD] structuredContent serialize warn: {exc}", flush=True)
-            if len(sc_json) > per_item_max:
-                out_res["structuredContent"] = {
-                    "_truncated": True,
-                    "note": f"structuredContent 过大（{len(sc_json)} 字符）已省略，请缩小查询范围或分页",
-                    "originalChars": len(sc_json),
-                }
-                changed = True
+            if isinstance(sc, dict) and set(sc.keys()) == {"output"} and isinstance(sc.get("output"), str):
+                sc_orig = sc["output"]
+                if first_text_pair is not None and sc_orig == first_text_pair[0]:
+                    sc_proc = first_text_pair[1]
+                else:
+                    sc_proc = _process_tool_text(sc_orig, per_item_max, lim, tool_name=tool_name, log_events=False)
+                if sc_proc != sc_orig:
+                    out_res["structuredContent"] = {"output": sc_proc}
+                    changed = True
+                # 安全兜底：极端转义膨胀仍超预算 2 倍时再退回占位
+                try:
+                    sc_check_len = len(json.dumps(out_res["structuredContent"], ensure_ascii=False))
+                except Exception:
+                    sc_check_len = len(sc_proc)
+                if sc_check_len > per_item_max * 2:
+                    out_res["structuredContent"] = {
+                        "_truncated": True,
+                        "note": f"structuredContent 过大（{sc_check_len} 字符）已省略，请缩小查询范围或分页",
+                        "originalChars": sc_check_len,
+                    }
+                    changed = True
+            else:
+                try:
+                    sc_json = json.dumps(sc, ensure_ascii=False)
+                except Exception as exc:
+                    sc_json = str(sc)
+                    print(f"[MCP-GUARD] structuredContent serialize warn: {exc}", flush=True)
+                if len(sc_json) > per_item_max:
+                    out_res["structuredContent"] = {
+                        "_truncated": True,
+                        "note": f"structuredContent 过大（{len(sc_json)} 字符）已省略，请缩小查询范围或分页",
+                        "originalChars": len(sc_json),
+                    }
+                    changed = True
         if not changed:
             return rpc_obj, False
         out = dict(rpc_obj)
@@ -666,6 +783,10 @@ data:
                         except (TypeError, ValueError):
                             continue
                         clean_args[lk] = max(1, min(iv, list_cap))
+
+            # 1c) Strip `prometheus_url` override on prometheus_* tools to prevent SSRF; always use trusted cluster PROMETHEUS_URL
+            if tool_name.startswith("prometheus_"):
+                clean_args.pop("prometheus_url", None)
 
             # 2) Always block dumping giant Prometheus generated rulefiles ConfigMaps (>150KB)
             if tool_name in ("k8s_get_resource_yaml", "k8s_get_resources", "k8s_describe_resource"):

@@ -1,6 +1,8 @@
 import {
   Activity,
+  Bell,
   Boxes,
+  Code2,
   FlaskConical,
   KeyRound,
   LogOut,
@@ -9,8 +11,10 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Plus,
   RefreshCw,
   Search,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -19,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { BRAND } from '@/config/brand';
+import { DEFAULT_CLUSTER_ID, type ClusterInfo } from '@/lib/clusterRegistry';
 import type { RouteTab } from '@/lib/routeHash';
 import type { ThemeMode } from '@/lib/theme';
 
@@ -31,7 +36,12 @@ interface SideNavProps {
   onToggleTheme: (next?: ThemeMode) => void;
   pendingApprovalCount: number;
   activeAlertCount: number;
+  securityPendingCount?: number;
   clusterOnline: boolean;
+  clusters?: ClusterInfo[];
+  activeCluster?: string;
+  onChangeCluster?: (clusterId: string) => void;
+  onOpenClusterOnboarding?: (tab?: 'list' | 'add') => void;
   refreshing: boolean;
   activeModelLabel?: string;
   authUsername?: string;
@@ -60,7 +70,12 @@ export function SideNav({
   onToggleTheme,
   pendingApprovalCount,
   activeAlertCount,
+  securityPendingCount = 0,
   clusterOnline,
+  clusters = [],
+  activeCluster = DEFAULT_CLUSTER_ID,
+  onChangeCluster,
+  onOpenClusterOnboarding,
   refreshing,
   activeModelLabel,
   authUsername,
@@ -96,8 +111,18 @@ export function SideNav({
       id: 'overview',
       label: '监控仪表盘',
       icon: Activity,
+    },
+    {
+      id: 'alerts',
+      label: '告警中心',
+      icon: Bell,
       badge: activeAlertCount > 0 ? activeAlertCount : undefined,
       badgeTone: 'err',
+    },
+    {
+      id: 'metrics',
+      label: '指标与服务',
+      icon: Code2,
     },
     {
       id: 'chat',
@@ -115,6 +140,13 @@ export function SideNav({
       icon: ShieldAlert,
       badge: pendingApprovalCount > 0 ? pendingApprovalCount : undefined,
       badgeTone: 'warn',
+    },
+    {
+      id: 'security',
+      label: '安全研判',
+      icon: Shield,
+      badge: securityPendingCount > 0 ? securityPendingCount : undefined,
+      badgeTone: 'err',
     },
   ];
 
@@ -436,14 +468,14 @@ export function SideNav({
           )
         )}
 
-        {/* Cluster Status & Refresh */}
+        {/* Cluster Status / Switcher & Refresh */}
         <div
           className={`flex items-center ${
-            isCompact ? 'justify-center py-1' : 'justify-between rounded-lg bg-well/70 px-2.5 py-1.5'
+            isCompact ? 'justify-center py-1' : 'justify-between gap-1.5 rounded-lg bg-well/70 px-2.5 py-1.5'
           }`}
         >
           {!isCompact && (
-            <div className="flex min-w-0 items-center gap-2" title={BRAND.clusterLabel}>
+            <div className="flex min-w-0 flex-1 items-center gap-2" title={BRAND.clusterLabel}>
               <span className="relative flex h-2 w-2 shrink-0">
                 {clusterOnline && (
                   <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-ok opacity-60" />
@@ -454,22 +486,53 @@ export function SideNav({
                   }`}
                 />
               </span>
-              <span className="truncate font-mono text-[11px] text-ink-2">
-                {BRAND.clusterLabel}
-              </span>
+              {clusters.length > 1 && onChangeCluster ? (
+                <select
+                  aria-label="侧边栏切换集群"
+                  value={activeCluster}
+                  onChange={(e) => onChangeCluster(e.target.value)}
+                  className="min-w-0 flex-1 cursor-pointer truncate bg-transparent font-mono text-[12px] font-medium text-ink focus:outline-none"
+                >
+                  {clusters.map((c) => (
+                    <option key={c.id} value={c.id} className="bg-surface text-ink">
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="truncate font-mono text-[11px] text-ink-2">
+                  {BRAND.clusterLabel}
+                </span>
+              )}
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={refreshing}
-            title="立即刷新集群监控与会话"
-            aria-label="立即刷新集群监控与会话"
-            className="ks-tap inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface hover:text-ink disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
-          </button>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {!isCompact && onOpenClusterOnboarding && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false);
+                  onOpenClusterOnboarding('add');
+                }}
+                title="接入新集群 / 多集群管理"
+                aria-label="接入新集群"
+                className="ks-tap inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface hover:text-chart-1"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={refreshing}
+              title="立即刷新集群监控与会话"
+              aria-label="立即刷新集群监控与会话"
+              className="ks-tap inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface hover:text-ink disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-chart-1' : ''}`} />
+            </button>
+          </div>
         </div>
       </div>
     </div>
