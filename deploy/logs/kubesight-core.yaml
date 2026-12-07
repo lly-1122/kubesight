@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubesight-core
+  namespace: kagent
+  labels:
+    app: kubesight-core
+    app.kubernetes.io/part-of: kubesight
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubesight-core
+  template:
+    metadata:
+      labels:
+        app: kubesight-core
+        app.kubernetes.io/part-of: kubesight
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubesight-core
+          image: kubesight-core:v0.1.0-phase1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8090
+          env:
+            - name: KUBESIGHT_CORE_LISTEN_ADDR
+              value: ":8090"
+            - name: KUBESIGHT_CORE_VICTORIALOGS_URL
+              value: "http://victorialogs.kagent.svc.cluster.local:9428"
+            - name: KUBESIGHT_CORE_TOKENS_FILE
+              value: "/etc/kubesight-core/tokens.json"
+            - name: KUBESIGHT_CORE_TRUST_PROXY
+              value: "true"
+            - name: KUBESIGHT_CORE_LOG_LEVEL
+              value: "info"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8090
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 300m
+              memory: 128Mi
+          volumeMounts:
+            - name: tokens
+              mountPath: /etc/kubesight-core
+              readOnly: true
+      volumes:
+        - name: tokens
+          secret:
+            secretName: kubesight-core-tokens
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubesight-core
+  namespace: kagent
+  labels:
+    app: kubesight-core
+    app.kubernetes.io/part-of: kubesight
+spec:
+  type: ClusterIP
+  selector:
+    app: kubesight-core
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090

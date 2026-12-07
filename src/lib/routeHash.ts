@@ -1,4 +1,12 @@
-export type RouteTab = 'overview' | 'alerts' | 'metrics' | 'chat' | 'cluster' | 'approvals' | 'security';
+export type RouteTab =
+  | 'overview'
+  | 'alerts'
+  | 'metrics'
+  | 'logs'
+  | 'chat'
+  | 'cluster'
+  | 'approvals'
+  | 'security';
 
 export interface ParsedRoute {
   tab: RouteTab;
@@ -13,6 +21,7 @@ export function parseRouteFromHash(rawHash: string): ParsedRoute {
   if (!trimmed || trimmed === 'overview') return { tab: 'overview' };
   if (trimmed === 'alerts') return { tab: 'alerts' };
   if (trimmed === 'metrics') return { tab: 'metrics' };
+  if (trimmed === 'logs') return { tab: 'logs' };
   if (trimmed === 'approvals') return { tab: 'approvals' };
   if (trimmed === 'cluster') return { tab: 'cluster' };
   if (trimmed === 'security') return { tab: 'security' };

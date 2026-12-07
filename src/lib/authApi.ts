@@ -17,7 +17,16 @@ export interface LoginResult {
   remainingAttempts?: number;
 }
 
-const PROTECTED_PREFIXES = ['/api/', '/prom/', '/dispatcher/', '/guard/', '/headlamp/', '/aegis/', '/cluster-mgr/'];
+const PROTECTED_PREFIXES = [
+  '/api/',
+  '/prom/',
+  '/dispatcher/',
+  '/guard/',
+  '/headlamp/',
+  '/aegis/',
+  '/cluster-mgr/',
+  '/core/',
+];
 
 export function isProtectedApiUrl(input: string): boolean {
   if (!input) return false;

@@ -78,6 +78,7 @@ import { CommandCenterOverlay } from './components/CommandCenterOverlay';
 import { CommandPalette } from './components/CommandPalette';
 import { FaultDrillModal } from './components/FaultDrillModal';
 import { LiveToastStack } from './components/LiveToastStack';
+import { LogInsightsPage } from './components/LogInsightsPage';
 import { LoginPage } from './components/LoginPage';
 import { MetricsExplorerPage } from './components/MetricsExplorerPage';
 import { ModelConfigModal } from './components/ModelConfigModal';
@@ -1319,6 +1320,12 @@ function AuthenticatedApp({
                 void handleQuickDiagnose(agName, prompt, title)
               }
             />
+          </div>
+        )}
+
+        {activeTab === 'logs' && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <LogInsightsPage onAskAiPrefill={handleAskAiPrefill} />
           </div>
         )}
 

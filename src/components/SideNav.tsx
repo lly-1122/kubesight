@@ -13,6 +13,7 @@ import {
   PanelLeftOpen,
   Plus,
   RefreshCw,
+  ScrollText,
   Search,
   Shield,
   ShieldAlert,
@@ -123,6 +124,11 @@ export function SideNav({
       id: 'metrics',
       label: '指标与服务',
       icon: Code2,
+    },
+    {
+      id: 'logs',
+      label: '日志洞察',
+      icon: ScrollText,
     },
     {
       id: 'chat',

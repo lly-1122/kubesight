@@ -989,6 +989,24 @@ data:
             out = out.replace("{{" + k + "}}", str(v))
         return out
 
+    def _format_alert_time(raw_ts):
+        try:
+            offset_h = float(os.getenv("ALERT_TZ_OFFSET_HOURS", "8") or "8")
+        except Exception:
+            offset_h = 8.0
+        tz = datetime.timezone(datetime.timedelta(hours=offset_h))
+        s = str(raw_ts or "").strip()
+        if not s:
+            return datetime.datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                return dt.strftime("%Y-%m-%d %H:%M:%S")
+            return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return s
+
     def _build_alert_context(alert_info):
         sev = _sanitize_severity(alert_info.get("severity"))
         status = str(alert_info.get("status") or "firing").lower()
@@ -996,7 +1014,7 @@ data:
         is_test = status == "test"
         status_cn = "测试验证" if is_test else ("已恢复" if is_resolved else "告警中")
         status_emoji = "🧪" if is_test else ("✅" if is_resolved else "🚨")
-        starts_at = str(alert_info.get("startsAt") or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        starts_at = _format_alert_time(alert_info.get("startsAt"))
         return {
             "status": status,
             "status_cn": status_cn,

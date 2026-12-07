@@ -1,14 +1,21 @@
-# KubeSight v1.3.3
+# KubeSight v1.4.0
 
-**轻量云原生多集群 Kubernetes 监控、多渠道告警、指标探索、原生资源管理、安全研判与 AI 智能排障工作台**
+**轻量云原生多集群 Kubernetes 监控、结构化日志洞察、多渠道告警、指标探索、原生资源管理、安全研判与 AI 智能排障工作台**
 
-KubeSight 基于 **kagent (CNCF Sandbox)** + **Prometheus / Alertmanager** + **Headlamp K8s Proxy** 深度融合构建，把多集群实时监控、告警中心与 6 渠道通知路由、全屏监控指挥大屏、PromQL 指标探索器、原生资源浏览器、安全研判（AegisOps）、AI 根因取证、审批改前/改后 Diff 门控（HITL）与标准《K8s 故障处置简报》整合到同一套极简深浅双主题界面中，并内置面向公网与内网的网关强鉴权体系。
+KubeSight 基于 **kagent (CNCF Sandbox)** + **Prometheus / Alertmanager** + **VictoriaLogs & Go `kubesight-core` & Rust `Vector`** + **Headlamp K8s Proxy** 深度融合构建，把多集群实时监控、Cloudflare 风格结构化日志洞察、告警中心与 6 渠道通知路由、全屏监控指挥大屏、PromQL 指标探索器、原生资源浏览器、安全研判（AegisOps）、AI 根因取证、审批改前/改后 Diff 门控（HITL）与标准《K8s 故障处置简报》整合到同一套极简深浅双主题界面中，并内置面向公网与内网的网关强鉴权体系。
 
-> 详细部署步骤与生产镜像发布请阅读：[完整部署指南（docs/DEPLOYMENT.md）](./docs/DEPLOYMENT.md) ｜ [更新日志（CHANGELOG.md）](./CHANGELOG.md) ｜ [UI 规范（UI_GUIDELINES.md）](./UI_GUIDELINES.md) ｜ [架构（ARCHITECTURE.md）](./ARCHITECTURE.md)
+> 详细部署步骤与架构设计请阅读：[完整部署指南（docs/DEPLOYMENT.md）](./docs/DEPLOYMENT.md) ｜ [平台架构蓝图（docs/ARCHITECTURE_BLUEPRINT.md）](./docs/ARCHITECTURE_BLUEPRINT.md) ｜ [更新日志（CHANGELOG.md）](./CHANGELOG.md) ｜ [UI 规范（UI_GUIDELINES.md）](./UI_GUIDELINES.md)
 
 ---
 
-## v1.3.3 核心升级亮点
+## v1.4.0 核心升级亮点（Phase 1 日志洞察平台闭环）
+
+- **Cloudflare 风格三区联动「日志洞察」(`#/logs`)**：
+  - 左侧可折叠分面 Top-N 占比排行（点击包含 `=` / 排除 `≠`，严格以当前筛选总日志数为分母且 `hits < total` 绝不误舍入成 100%）+ 顶部双降噪快捷芯片（**排除静态资源** / **排除自身轮询含 `kube-probe`**）、自定义筛选校验与支持鼠标框选缩放的 Nice Numbers 趋势图 + 底部结构化日志表（可展开 JSON 明细、属性检索、快照锁窗翻页与一键「询问 AI」）。
+- **超轻量 Go 平台核心 (`services/kubesight-core`) + VictoriaLogs + Vector 边车**：
+  - 纯 Go 1.23 标准库构建（2.94 MB `scratch` 镜像，实机空载仅 ~3 MiB RAM；整套 VictoriaLogs + Core + Vector 仅增耗 ~30 MiB 内存）；
+  - 严格三层信任边界：`VictoriaLogs` 仅 ClusterIP（`10Gi` PVC + `14d` 自动清理）绝不暴露公网；`/ingest/v1/logs` 由 Go 侧完成 SHA-256 常量时间 Token 鉴权、O(1) LRU 双维限流（适配 `CF-Connecting-IP`）、防 Zip-Bomb 与服务端强制覆写 `host_id` / `source_type`；`/core/v1/logs/*` 由 Nginx `auth_request` 强鉴权保护并采用精确 LogsQL `stats by` Top-N 聚合。
+- **告警通知北京时间化 & 多集群 `KubeletDown` 模板修复**：`alert-dispatcher` 自动格式化 `UTC+8` 北京时间；`cluster-mgr` 外部集群接入模板补齐 `kubelet /metrics` 采集；配套 k3s `HelmChartConfig/traefik` 持久化 `externalTrafficPolicy: Local` 保留局域网真实客户端 IP。
 
 - **告警中心、6 渠道多路径通知与监控指挥大屏 (`#/alerts`)**：对接 Alertmanager v2 实时告警与静默规则，支持告警认领/确认、快捷静默、24h 趋势与 4 Tab 详情抽屉；内置 **钉钉（ActionCard + HMAC-SHA256 加签）、企业微信、飞书交互卡片、SMTP 邮件、Telegram（支持反代 `apiBase` / `proxyUrl`）与通用 Webhook** 6 类路由、5 套可复用消息模板、恢复通知（`send_resolved`）、在线测试与投递日志；新增全屏 **监控指挥大屏**（0–100 健康度评分、告警分布环、实时流与 24h 投递率）。
 - **指标与服务探索器 (`#/metrics`) & 高精度响应式图表 (`ExplorerChart`)**：新增 PromQL 自由查询探索器（指标补全、预设、查询历史、折线/面积/堆叠柱状图、按峰值降序 Top-12）与 Exporter/Service 自动发现；`ExplorerChart` 基于 `ResizeObserver` 1:1 坐标映射与时间戳精确对齐悬停，彻底消除稀疏 `topk()` 序列偏移与孤立噪点。
@@ -144,8 +151,8 @@ sudo -E bash deploy/install.sh
 ### 2. Docker 镜像构建（多节点 / 生产集群）
 
 ```bash
-docker build -t <your-registry>/kubesight-ui:v1.3.3 .
-docker push <your-registry>/kubesight-ui:v1.3.3
+docker build -t <your-registry>/kubesight-ui:v1.4.0 .
+docker push <your-registry>/kubesight-ui:v1.4.0
 ```
 
 随后修改 [deploy/kubesight-ui-deployment.yaml](./deploy/kubesight-ui-deployment.yaml) 中的镜像地址并应用清单，详细步骤见 [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)。
@@ -157,7 +164,7 @@ cp .env.example .env.local
 # 编辑 .env.local，将 VITE_PROXY_TARGET 指向已部署 KubeSight 的集群地址
 
 npm ci
-npm test      # 前端单元测试（node --test tests/*.test.ts，当前 97 用例）
+npm test      # 前端单元测试（node --test tests/*.test.ts，当前 106 用例）
 npm run lint  # oxlint 代码检查
 npm run dev   # Vite 热更新开发服务 (http://localhost:5173)
 npm run build # tsc -b && vite build 生产构建
@@ -189,7 +196,7 @@ E2E_BASE_URL=http://localhost:4173 npm run test:e2e     # 指向本地 vite prev
 E2E_CHROME=/path/to/chrome npm run test:e2e             # 指定 Chrome 可执行文件
 ```
 
-覆盖 **114 项检查**：`#/overview`、`#/alerts`、`#/metrics`、`#/chat`、`#/cluster`、`#/approvals`、`#/security` 七页在 `1920×1080` / `1440×900` / `1280×720` 下渲染正常、`console.error`/`pageerror` 为 0、无横向滚动、字体统一且无外网字体请求；稀疏 `topk()` 曲线时间戳悬停对齐；告警中心与全屏监控指挥大屏交互；集群 10 个 Tab 单行、Events `24h` 历史归档与接口超时恢复。逐项输出 PASS/FAIL，任一失败退出码为 1；失败截图写入系统临时目录（不落仓库）。
+覆盖 **127 项检查**：`#/overview`、`#/alerts`、`#/metrics`、`#/logs`、`#/chat`、`#/cluster`、`#/approvals`、`#/security` 八页在 `1920×1080` / `1440×900` / `1280×720` 下渲染正常、`console.error`/`pageerror` 为 0、无横向滚动、字体统一且无外网字体请求；日志洞察三区联动、双降噪开关与框选缩放；稀疏 `topk()` 曲线时间戳悬停对齐；告警中心与全屏监控指挥大屏交互；集群 10 个 Tab 单行、Events `24h` 历史归档与接口超时恢复。逐项输出 PASS/FAIL，任一失败退出码为 1；失败截图写入系统临时目录（不落仓库）。
 
 ---
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.4.0 (2026-12-07)
+
+### Phase 1：平台级日志洞察底座与 Cloudflare 风格三区联动工作区 (`#/logs`)
+- **正式架构蓝图**：新增 [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md)，确立 **VictoriaLogs + Go `kubesight-core` + Rust `Vector`** 统一日志与平台演进路线、Canonical Log Schema v1、双层降噪规范及三层写入/查询/存储信任边界。
+- **零外部依赖 Go 平台核心 (`services/kubesight-core`)**：
+  - 纯 Go 1.23 标准库构建（`scratch` 非 root 镜像 2.94 MB，空载内存 ~3 MiB），7 个核心包通过 `go vet` 与 `CGO_ENABLED=1 go test -race` 全量测试；
+  - **写入安全边界 (`POST /ingest/v1/logs`)**：SHA-256 常量时间 Token 鉴权（Secret 仅存摘要）、O(1) LRU Token + 来源 IP 双维令牌桶限流（优先识别 `CF-Connecting-IP`）、Gzip 防 Zip-Bomb 双体积上限、单批上限与服务端强制覆写 `host_id` / 校验补齐 `source_type`；
+  - **结构化规范化与防绕过降噪**：自动拆分 `request_uri` 为 `path` + `query_string`、归一化 `host`/`client_ip`/`status_class`/`latency_ms`（保留 `0.0ms`），内置静态资源与 KubeSight 自身轮询/`kube-probe/*` 探活标注（写操作与路径穿越探针永不隐藏）；
+  - **查询 BFF (`POST/GET /api/v1/logs/{query,hits,facets,summary,schema}`) 与精确高基数分面**：严格字段白名单 + 参数化防注入 LogsQL 编译；`/facets` 升级为精确 LogsQL `stats by (<field>) count() as hits | sort by (hits desc, <field> asc) limit N`（彻底解决高基数 `path` 丢计数问题），排除空值并以全量命中数（`summary total`）为分母、严禁 `hits < total` 误舍入成 `100%`。
+- **k3s 实机部署清单 (`deploy/logs/`) 与网关改造**：
+  - 新增 ClusterIP-only `VictoriaLogs v1.55.0`（`10Gi` PVC + `-retentionPeriod=14d`）、`kubesight-core` Deployment/Secret 初始化脚本、`Vector 0.43.1` 边车配置与 k3s `HelmChartConfig/traefik`（持久化 `externalTrafficPolicy: Local` 保留局域网真实来源 IP）；
+  - 更新 [deploy/nginx-configmap.yaml](deploy/nginx-configmap.yaml)：启用 `log_format kubesight_json`、新增免日志 `/nginx-healthz` Kubelet 探针、挂载 `/core/v1/logs/`（强鉴权 `auth_request`）与 `/ingest/v1/logs`（Go 侧 Token 鉴权）。
+- **Cloudflare 风格三区联动前端 (`#/logs`)**：
+  - 新增 `LogInsightsPage`、`LogFacetRail`、`LogHitsChart`、`LogEventsTable` 与 `logsApi.ts`：左侧可折叠分面 Top-N 占比条（点击包含/排除双向联动）+ 顶部 KPI、双降噪快捷芯片（「排除静态资源」「排除自身轮询」）、自定义筛选器校验与 Nice Numbers 纵轴可框选缩放趋势图 + 底部紧凑日志表（「采集主机」列对齐、可展开 JSON 明细检索、快照锁窗分页与青色微边框深底「询问 AI」）；
+  - 全量验证：前端单测 **106 / 106 PASS**、Go 后端 **7 / 7 包 PASS**、Python 护栏单测 **49 / 49 PASS**、Playwright E2E **127 / 127 ALL GREEN**。
+
+### 运维与告警联动优化
+- **告警通知本地化与多集群模板补齐**：[deploy/alert-dispatcher.yaml](deploy/alert-dispatcher.yaml) 支持告警时间自动转北京时间（`UTC+8`，可通过 `ALERT_TZ_OFFSET_HOURS` 配置）；[deploy/cluster-mgr.yaml](deploy/cluster-mgr.yaml) 外部集群 Onboarding 模板补齐 `job_name: kubelet`（`metrics_path: /metrics`），消除外部集群 `KubeletDown` 误报。
+
 ## v1.3.3 (2026-12-07)
 
 ### 新增核心模块

@@ -9,6 +9,7 @@ describe('authApi route classification and countdown formatting', () => {
     assert.equal(isProtectedApiUrl('/prom/api/v1/query?query=up'), true);
     assert.equal(isProtectedApiUrl('/dispatcher/alerts'), true);
     assert.equal(isProtectedApiUrl('/guard/status'), true);
+    assert.equal(isProtectedApiUrl('/core/v1/logs/query'), true);
     assert.equal(isProtectedApiUrl('/headlamp/clusters/main/api/v1/pods'), true);
 
     assert.equal(isProtectedApiUrl('/auth/status'), false);

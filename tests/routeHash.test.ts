@@ -8,6 +8,7 @@ describe('parseRouteFromHash', () => {
     assert.deepEqual(parseRouteFromHash('#'), { tab: 'overview' });
     assert.deepEqual(parseRouteFromHash('#/overview'), { tab: 'overview' });
     assert.deepEqual(parseRouteFromHash('#/approvals'), { tab: 'approvals' });
+    assert.deepEqual(parseRouteFromHash('#/logs'), { tab: 'logs' });
     assert.deepEqual(parseRouteFromHash('#/cluster'), { tab: 'cluster' });
     assert.deepEqual(parseRouteFromHash('#/chat'), { tab: 'chat' });
     assert.deepEqual(parseRouteFromHash('#/unknown-route'), { tab: 'overview' });
@@ -40,6 +41,7 @@ describe('buildRouteHash', () => {
   it('builds canonical hash paths', () => {
     assert.equal(buildRouteHash('overview'), '#/overview');
     assert.equal(buildRouteHash('approvals'), '#/approvals');
+    assert.equal(buildRouteHash('logs'), '#/logs');
     assert.equal(buildRouteHash('cluster'), '#/cluster');
     assert.equal(buildRouteHash('chat'), '#/chat');
     assert.equal(buildRouteHash('chat', 'sess 1'), '#/chat/sess%201');

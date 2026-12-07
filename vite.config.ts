@@ -55,6 +55,14 @@ export default defineConfig(({ mode }) => {
           target: proxyTarget,
           changeOrigin: true,
         },
+        '/aegis': {
+          target: proxyTarget,
+          changeOrigin: true,
+        },
+        '/core': {
+          target: proxyTarget,
+          changeOrigin: true,
+        },
         '/headlamp': {
           target: proxyTarget,
           changeOrigin: true,

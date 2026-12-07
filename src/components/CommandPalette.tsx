@@ -11,6 +11,7 @@ import {
   Moon,
   Radio,
   RefreshCw,
+  ScrollText,
   Search,
   Server,
   Shield,
@@ -113,6 +114,15 @@ export function CommandPalette({
         icon: Code2,
         keywords: 'metrics promql query history service exporter 指标 查询 表达式 历史 服务 自动发现',
         onSelect: () => onChangeTab('metrics'),
+      },
+      {
+        id: 'nav-logs',
+        group: '视图与外观',
+        title: '日志洞察 (Log Insights)',
+        subtitle: '分面排行、请求状态趋势图、双降噪筛选与结构化 JSON 日志检索',
+        icon: ScrollText,
+        keywords: 'logs insights nginx victorialogs logsql facet 日志 洞察 检索 流量 分面 趋势',
+        onSelect: () => onChangeTab('logs'),
       },
       ...(onOpenCommandCenter
         ? [

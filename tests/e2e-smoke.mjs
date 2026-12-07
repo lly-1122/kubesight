@@ -220,6 +220,157 @@ async function mockHandler(route) {
     }
     if (p === '/aegis/cases') return json(route, { ok: true, engineRunning: false, cases: [] });
     if (p.startsWith('/aegis/')) return json(route, { ok: true });
+    if (p === '/core/v1/logs/schema') {
+      return json(route, {
+        schema_version: 'v1',
+        stream_fields: ['host_id', 'source_type'],
+        filterable_fields: ['host_id', 'source_type', 'host', 'method', 'path', 'status', 'status_class', 'client_ip', 'service', 'request_id'],
+        facet_fields: ['path', 'status_class', 'method', 'host', 'client_ip', 'host_id', 'source_type', 'status', 'level'],
+        group_by_fields: ['status_class', 'method', 'host_id', 'source_type', 'level', 'host'],
+        filter_operators: ['eq', 'neq', 'prefix', 'not_prefix', 'contains', 'not_contains', 'in', 'not_in'],
+        default_facets: ['path', 'status_class', 'method', 'host', 'client_ip', 'host_id', 'source_type'],
+        default_noise_rules: {
+          static_prefixes: ['/assets/', '/static/'],
+          static_extensions: ['.js', '.css', '.png', '.woff2'],
+          poll_exact_paths: ['/auth/status', '/prom/api/v1/query'],
+          poll_prefixes: ['/headlamp/clusters/', '/core/v1/logs/'],
+          readonly_post_poll_paths: ['/core/v1/logs/query'],
+          safe_methods_only: ['GET', 'HEAD', 'OPTIONS'],
+        },
+        limits: { max_query_limit: 1000, max_query_offset: 100000, max_query_range_sec: 2592000, max_facet_limit: 50 },
+      });
+    }
+    if (p === '/core/v1/logs/summary') {
+      return json(route, {
+        total: 320,
+        ok_2xx: 302,
+        redir_3xx: 4,
+        err_4xx: 11,
+        err_5xx: 3,
+        error_rate_pct: 4.38,
+        avg_latency_ms: 28.4,
+        p50_latency_ms: 14.2,
+        p95_latency_ms: 145.6,
+        p99_latency_ms: 620.0,
+        unique_ips: 8,
+        unique_paths: 14,
+        start: iso(now - 3600000),
+        end: iso(now),
+        compiled_query: '-is_static:="true" -is_internal_poll:="true"',
+        duration_ms: 3.1,
+      });
+    }
+    if (p === '/core/v1/logs/hits') {
+      const buckets = Array.from({ length: 12 }, (_, idx) => iso(now - (11 - idx) * 300000));
+      return json(route, {
+        step: '5m',
+        group_by: 'status_class',
+        total: 320,
+        series: [
+          { key: '2xx', fields: { status_class: '2xx' }, timestamps: buckets, values: [18, 24, 21, 30, 28, 35, 22, 26, 29, 25, 20, 24], total: 302 },
+          { key: '4xx', fields: { status_class: '4xx' }, timestamps: buckets, values: [0, 1, 0, 2, 1, 3, 0, 1, 1, 0, 1, 1], total: 11 },
+          { key: '5xx', fields: { status_class: '5xx' }, timestamps: buckets, values: [0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0], total: 3 },
+        ],
+        start: iso(now - 3600000),
+        end: iso(now),
+        compiled_query: '-is_static:="true" -is_internal_poll:="true"',
+        duration_ms: 2.2,
+      });
+    }
+    if (p === '/core/v1/logs/facets') {
+      return json(route, {
+        total_hits: 320,
+        facets: [
+          {
+            field: 'path',
+            values: [
+              { value: '/api/agents', hits: 140, pct: 43.75 },
+              { value: '/api/sessions', hits: 95, pct: 29.69 },
+              { value: '/api/orders', hits: 32, pct: 10.0 },
+            ],
+          },
+          {
+            field: 'status_class',
+            values: [
+              { value: '2xx', hits: 302, pct: 94.38 },
+              { value: '4xx', hits: 11, pct: 3.44 },
+              { value: '5xx', hits: 3, pct: 0.94 },
+            ],
+          },
+          {
+            field: 'method',
+            values: [
+              { value: 'GET', hits: 280, pct: 87.5 },
+              { value: 'POST', hits: 40, pct: 12.5 },
+            ],
+          },
+          {
+            field: 'client_ip',
+            values: [{ value: '10.42.0.1', hits: 290, pct: 90.63 }],
+          },
+        ],
+        start: iso(now - 3600000),
+        end: iso(now),
+        compiled_query: '-is_static:="true" -is_internal_poll:="true"',
+        duration_ms: 4.5,
+      });
+    }
+    if (p === '/core/v1/logs/query') {
+      return json(route, {
+        items: [
+          {
+            timestamp: iso(now - 15000),
+            host_id: 'k3s-main',
+            source_type: 'nginx_access',
+            host: 'kubesight.local',
+            method: 'POST',
+            path: '/api/orders',
+            query_string: 'dryRun=false',
+            status: 502,
+            status_class: '5xx',
+            latency_ms: 812.4,
+            client_ip: '10.42.0.1',
+            level: 'error',
+            message: 'POST /api/orders 502 812.4ms',
+            bytes_sent: 512,
+            request_id: 'req-e2e-502',
+            upstream_addr: '10.43.0.21:8080',
+            upstream_status: '502',
+            upstream_latency_ms: 810.1,
+            service: 'kubesight-ui',
+            is_static: false,
+            is_internal_poll: false,
+          },
+          {
+            timestamp: iso(now - 45000),
+            host_id: 'k3s-main',
+            source_type: 'nginx_access',
+            host: 'kubesight.local',
+            method: 'GET',
+            path: '/api/agents',
+            status: 200,
+            status_class: '2xx',
+            latency_ms: 11.2,
+            client_ip: '10.42.0.1',
+            level: 'info',
+            message: 'GET /api/agents 200 11.2ms',
+            bytes_sent: 4096,
+            request_id: 'req-e2e-200',
+            service: 'kubesight-ui',
+            is_static: false,
+            is_internal_poll: false,
+          },
+        ],
+        count: 2,
+        has_more: false,
+        limit: 100,
+        offset: 0,
+        start: iso(now - 3600000),
+        end: iso(now),
+        compiled_query: '-is_static:="true" -is_internal_poll:="true" | sort by (_time desc)',
+        duration_ms: 2.9,
+      });
+    }
     if (p.startsWith('/headlamp/clusters/main')) {
       const sub = p.slice('/headlamp/clusters/main'.length) || '/';
       const list = headlampList(sub);
@@ -245,7 +396,7 @@ async function newPage(browser, viewport, routeExtra) {
     const u = route.request().url();
     const p = new URL(u).pathname;
     if (/^https?:/.test(u) && !u.includes(new URL(BASE).host) && /fonts\.googleapis|fonts\.gstatic|\.(woff2?|ttf|otf)(\?|$)/.test(u)) { extFonts.push(u); return route.abort(); }
-    if (['/auth/', '/api/', '/prom/', '/dispatcher/', '/guard/', '/headlamp/', '/aegis/'].some((x) => p.startsWith(x)) || p === '/auth/status') {
+    if (['/auth/', '/api/', '/prom/', '/dispatcher/', '/guard/', '/headlamp/', '/aegis/', '/core/'].some((x) => p.startsWith(x)) || p === '/auth/status') {
       return routeExtra ? routeExtra(route, p) : mockHandler(route);
     }
     return route.continue();
@@ -269,6 +420,7 @@ async function run() {
     ['/#/overview', 'overview'],
     ['/#/alerts', 'alerts'],
     ['/#/metrics', 'metrics'],
+    ['/#/logs', 'logs'],
     ['/#/chat', 'chat'],
     ['/#/cluster', 'cluster'],
     ['/#/approvals', 'approvals'],
@@ -630,6 +782,119 @@ async function run() {
       record('alerts-flow', '告警中心新建路径弹窗与监控指挥大屏交互正常', modalVisible && ccVisible && errs.length === 0, `modal=${modalVisible}, cc=${ccVisible}, errs=${errs.length}`);
     } catch (e) {
       record('alerts-flow', '告警中心新建路径弹窗与监控指挥大屏交互正常', false, e.message);
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  // ---- 日志洞察三区联动实测（降噪开关、分面联动、表格展开 JSON 与属性搜索） ----
+  {
+    const vp = VIEWPORTS[0];
+    const seenPayloads = [];
+    const { ctx, page, errs } = await newPage(browser, vp, async (route, p) => {
+      if (p === '/core/v1/logs/query' && route.request().method() === 'POST') {
+        try {
+          seenPayloads.push(JSON.parse(route.request().postData() || '{}'));
+        } catch {}
+      }
+      return mockHandler(route);
+    });
+    try {
+      await page.goto(BASE + '/#/logs', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(1600);
+
+      const hasAll3Zones =
+        (await page.getByTestId('log-facet-rail').count()) > 0 &&
+        (await page.getByTestId('log-hits-chart').count()) > 0 &&
+        (await page.getByTestId('log-events-table').count()) > 0;
+
+      const initialQueryCount = seenPayloads.length;
+      const initialPayload = seenPayloads[0] || {};
+      const noiseDefaultOn =
+        initialPayload.exclude_static === true && initialPayload.exclude_internal_poll === true;
+
+      // Click a facet value in Zone 1 -> should create active filter chip & trigger re-query with path_exact
+      await page.getByTestId('log-facet-rail').getByRole('button', { name: '/api/orders', exact: true }).click();
+      await page.waitForTimeout(600);
+      const chipVisible = (await page.getByTestId('active-filter-chip').count()) === 1;
+      const afterFacet = seenPayloads[seenPayloads.length - 1] || {};
+      const facetLinked = afterFacet.path_exact === '/api/orders';
+
+      // Toggle exclude_static chip OFF -> should send exclude_static: false
+      await page.getByTestId('chip-exclude-static').click();
+      await page.waitForTimeout(600);
+      const afterNoiseToggle = seenPayloads[seenPayloads.length - 1] || {};
+      const noiseToggled = afterNoiseToggle.exclude_static === false;
+
+      // Switch to stacked bar mode -> first bar must stay inside plot area (>= padL=44)
+      await page.getByTestId('log-hits-chart').getByRole('button', { name: '柱状' }).click();
+      await page.waitForTimeout(200);
+      const firstBarX = Number(
+        await page.locator('svg[data-testid="log-hits-svg"] rect').first().getAttribute('x'),
+      );
+      const barClean = Number.isFinite(firstBarX) && firstBarX >= 44;
+
+      // Brush-to-zoom drag on chart -> must emit custom ISO start/end window
+      const beforeBrush = seenPayloads.length;
+      const svgBox = await page.getByTestId('log-hits-svg').boundingBox();
+      await page.mouse.move(svgBox.x + svgBox.width * 0.25, svgBox.y + svgBox.height * 0.5);
+      await page.mouse.down();
+      await page.mouse.move(svgBox.x + svgBox.width * 0.65, svgBox.y + svgBox.height * 0.5, { steps: 5 });
+      await page.mouse.up();
+      await page.waitForTimeout(500);
+      const afterBrush = seenPayloads[seenPayloads.length - 1] || {};
+      const brushLinked =
+        seenPayloads.length > beforeBrush &&
+        typeof afterBrush.start === 'string' &&
+        afterBrush.start.includes('T') &&
+        typeof afterBrush.end === 'string' &&
+        afterBrush.end.includes('T');
+
+      // Custom filter popover validation: invalid status rejected, valid status accepted
+      await page.getByTestId('add-filter-btn').click();
+      await page.waitForTimeout(150);
+      const form = page.locator('form').filter({ hasText: '新建结构化筛选' });
+      await form.locator('select').nth(0).selectOption('status');
+      await form.locator('select').nth(1).selectOption('eq');
+      await form.locator('input').fill('abc');
+      await form.getByRole('button', { name: '应用' }).click();
+      await page.waitForTimeout(150);
+      const invalidRejected = (await form.locator('[role="alert"]').count()) === 1;
+      await form.locator('input').fill('502');
+      await form.getByRole('button', { name: '应用' }).click();
+      await page.waitForTimeout(400);
+      const afterCustom = seenPayloads[seenPayloads.length - 1] || {};
+      const customAccepted = Array.isArray(afterCustom.statuses) && afterCustom.statuses.includes(502);
+
+      // Expand first log row & verify JSON detail + property search
+      await page.getByTestId('log-event-row').first().click();
+      await page.waitForTimeout(300);
+      const detail = page.getByTestId('log-row-detail');
+      const detailVisible = (await detail.count()) === 1 && (await detail.getByText('req-e2e-502', { exact: false }).count()) > 0;
+      await detail.getByPlaceholder('搜索 JSON 属性名或值...').fill('upstream_addr');
+      await page.waitForTimeout(200);
+      const propFiltered = (await detail.getByText('10.43.0.21:8080', { exact: false }).count()) > 0;
+
+      record(
+        'logs-linkage',
+        '日志洞察三区联动、单次首屏请求、柱状图无遮挡、框选缩放、自定义校验与 JSON 检索正常',
+        hasAll3Zones &&
+          initialQueryCount === 1 &&
+          noiseDefaultOn &&
+          chipVisible &&
+          facetLinked &&
+          noiseToggled &&
+          barClean &&
+          brushLinked &&
+          invalidRejected &&
+          customAccepted &&
+          detailVisible &&
+          propFiltered &&
+          errs.length === 0,
+        `zones=${hasAll3Zones}, initCalls=${initialQueryCount}, noiseDefault=${noiseDefaultOn}, facetLinked=${facetLinked}, noiseOff=${noiseToggled}, barX=${firstBarX}, brush=${brushLinked}, valReject=${invalidRejected}, custom502=${customAccepted}, detail=${detailVisible}, propFilter=${propFiltered}, errs=${errs.length}`,
+      );
+    } catch (e) {
+      record('logs-linkage', '日志洞察三区联动、双降噪开关与行内 JSON 展开检索正常', false, e.message);
     } finally {
       await ctx.close();
     }
