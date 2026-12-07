@@ -10,18 +10,14 @@ KubeSight 基于 **kagent (CNCF Sandbox)** + **Prometheus / Alertmanager** + **V
 
 ## v1.4.0 核心升级亮点（Phase 1 日志洞察平台闭环）
 
+> 完整历史版本变更明细请见 [CHANGELOG.md](./CHANGELOG.md)。
+
 - **Cloudflare 风格三区联动「日志洞察」(`#/logs`)**：
   - 左侧可折叠分面 Top-N 占比排行（点击包含 `=` / 排除 `≠`，严格以当前筛选总日志数为分母且 `hits < total` 绝不误舍入成 100%）+ 顶部双降噪快捷芯片（**排除静态资源** / **排除自身轮询含 `kube-probe`**）、自定义筛选校验与支持鼠标框选缩放的 Nice Numbers 趋势图 + 底部结构化日志表（可展开 JSON 明细、属性检索、快照锁窗翻页与一键「询问 AI」）。
 - **超轻量 Go 平台核心 (`services/kubesight-core`) + VictoriaLogs + Vector 边车**：
   - 纯 Go 1.23 标准库构建（2.94 MB `scratch` 镜像，实机空载仅 ~3 MiB RAM；整套 VictoriaLogs + Core + Vector 仅增耗 ~30 MiB 内存）；
   - 严格三层信任边界：`VictoriaLogs` 仅 ClusterIP（`10Gi` PVC + `14d` 自动清理）绝不暴露公网；`/ingest/v1/logs` 由 Go 侧完成 SHA-256 常量时间 Token 鉴权、O(1) LRU 双维限流（适配 `CF-Connecting-IP`）、防 Zip-Bomb 与服务端强制覆写 `host_id` / `source_type`；`/core/v1/logs/*` 由 Nginx `auth_request` 强鉴权保护并采用精确 LogsQL `stats by` Top-N 聚合。
 - **告警通知北京时间化 & 多集群 `KubeletDown` 模板修复**：`alert-dispatcher` 自动格式化 `UTC+8` 北京时间；`cluster-mgr` 外部集群接入模板补齐 `kubelet /metrics` 采集；配套 k3s `HelmChartConfig/traefik` 持久化 `externalTrafficPolicy: Local` 保留局域网真实客户端 IP。
-
-- **告警中心、6 渠道多路径通知与监控指挥大屏 (`#/alerts`)**：对接 Alertmanager v2 实时告警与静默规则，支持告警认领/确认、快捷静默、24h 趋势与 4 Tab 详情抽屉；内置 **钉钉（ActionCard + HMAC-SHA256 加签）、企业微信、飞书交互卡片、SMTP 邮件、Telegram（支持反代 `apiBase` / `proxyUrl`）与通用 Webhook** 6 类路由、5 套可复用消息模板、恢复通知（`send_resolved`）、在线测试与投递日志；新增全屏 **监控指挥大屏**（0–100 健康度评分、告警分布环、实时流与 24h 投递率）。
-- **指标与服务探索器 (`#/metrics`) & 高精度响应式图表 (`ExplorerChart`)**：新增 PromQL 自由查询探索器（指标补全、预设、查询历史、折线/面积/堆叠柱状图、按峰值降序 Top-12）与 Exporter/Service 自动发现；`ExplorerChart` 基于 `ResizeObserver` 1:1 坐标映射与时间戳精确对齐悬停，彻底消除稀疏 `topk()` 序列偏移与孤立噪点。
-- **多集群纳管与隔离 (`cluster-mgr`)**：侧栏一键接入外部 K8s 集群（最小权限 Onboarding 清单生成、多 Context `kubeconfig` / Token / mTLS 接入、SSRF 防护），全局集群切换并自动隔离 PromQL 指标视角。
-- **安全研判工作台 (`#/security` · AegisOps Bridge)**：可选接入宿主机轻量安全桥接服务，支持高频 40x 扫描、SQLi / 路径穿越 / 爆破检测、模拟攻击演练、AI 安全研判与 HITL 缓解联动。
-- **公网隧道与防爆破鉴权加固**：`kubesight-auth` 优先识别 `CF-Connecting-IP`（适配 Cloudflare Tunnel 等公网反代，按真实访客 IP 独立计数）并将渐进锁定策略收紧为 **3 次（5m）/ 6 次（30m）/ 10 次（60m）**。
 
 ---
 
@@ -40,6 +36,9 @@ KubeSight 基于 **kagent (CNCF Sandbox)** + **Prometheus / Alertmanager** + **V
 - **指标与服务探索器 (`#/metrics`)**
   - PromQL 自由表达式探索器：指标自动补全、预设模板、历史记录、`折线 / 面积 / 堆叠柱状图` 一键切换，按峰值降序展示 Top-12，支持按时间戳精确对齐悬停与秒/毫秒自动归一化。
   - 自动发现 Prometheus Scrape Job / Exporter 服务，提供服务维度快速监控视图。
+- **结构化日志洞察 (`#/logs` · VictoriaLogs + Go `kubesight-core` + Rust `Vector`)**
+  - 复刻 Cloudflare 三区联动体验：左侧可折叠分面 Top-N 占比排行（点击包含/排除联动）+ 顶部 KPI、双降噪快捷芯片（排除静态资源 / 排除自身轮询含 `kube-probe`）与可框选缩放趋势图 + 底部结构化日志表（展开 JSON 明细、属性过滤、一键「询问 AI」）。
+  - 严格隔离存储信任边界：`VictoriaLogs` 仅集群内部 `ClusterIP` 访问；所有写入经 `kubesight-core` `/ingest/v1/logs` 执行 SHA-256 常量时间 Token 鉴权、双维限流与服务端强制补齐 `host_id` / `source_type`。
 - **原生融合集群资源台 (`#/cluster`)**
   - 直连 Headlamp 集群内认证代理（`/headlamp/clusters/<cluster>/...`），原生渲染 `Pods` / `Deployments` / `StatefulSets` / `CronJobs` / `PVC` / `ConfigMaps` / `Services & Ingress` / `Nodes` / `Events` / `Namespaces`，无白屏切换。
   - **Events 历史归档**：Events 支持 `实时 / 24h / 7天` 切换；历史由 `alert-dispatcher` 定期压缩归档（按 `uid` 去重、当天 `jsonl` 跨天 `gzip`、默认保留 30 天），避免 k8s 事件默认 TTL（约 1h）过期导致记录丢失。
@@ -56,7 +55,7 @@ KubeSight 基于 **kagent (CNCF Sandbox)** + **Prometheus / Alertmanager** + **V
   - 批量同意/拒绝与理由回传；新告警或新待审批到达时右下角弹出非侵入式实时 Toast；告警排障记录支持 `alert-dispatcher` 重启后自动回填。
   - 内置 **故障演练沙盒**（RBAC 严格隔离于 `biz-test/demo-biz`），可一键注入错误镜像或 `CrashLoopBackOff`，端到端验证 `告警 -> 多渠道通知 + AI 自动取证 -> 审批 -> 自愈` 全闭环。
 - **安全与鉴权（网关 + 独立微服务 + 公网反代适配）**
-  - Nginx 网关对 `/api/`、`/prom/`、`/dispatcher/`、`/guard/`、`/cluster-mgr/`、`/aegis/`、`/headlamp/clusters/` 统一 `auth_request` 强鉴权（未认证 401 / 跳登录），严格 CSP、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 等安全头。
+  - Nginx 网关对 `/api/`、`/prom/`、`/core/v1/logs/`、`/dispatcher/`、`/guard/`、`/cluster-mgr/`、`/aegis/`、`/headlamp/clusters/` 统一 `auth_request` 强鉴权（未认证 401 / 跳登录），严格 CSP、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 等安全头。
   - 独立零权限鉴权微服务 `kubesight-auth`：`scrypt` 加盐哈希 + HMAC 会话表实时吊销 + `CF-Connecting-IP` 真实访客 IP 识别 + 3/6/10 次渐进防爆破锁定 + 可选 TOTP 2FA；前端 `LoginPage` + 全局 `401` 拦截器。
 - **界面内快捷配置模型与 API Key & 统一克制界面**
   - 左侧栏底部「模型与 API Key」弹窗，一键切换 DeepSeek、硅基流动、通义千问、OpenAI、Claude、Gemini 或本地 Ollama，直写 Kubernetes `Secret` 与 `ModelConfig` 即时生效。
@@ -73,11 +72,16 @@ flowchart LR
   Nginx -->|"静态 SPA"| UI["React 19 + Tailwind v4 + SVG Charts"]
   Nginx -->|"/api/*"| Kagent["kagent-controller (:8083)"]
   Nginx -->|"/prom/*"| Prom["Prometheus (:9090)"]
+  Nginx -->|"/core/v1/logs/* (强鉴权)<br/>/ingest/v1/logs (Token 鉴权)"| Core["kubesight-core (Go 1.23, :8090)"]
   Nginx -->|"/headlamp/*"| Headlamp["Headlamp Server (多集群只读代理)"]
   Nginx -->|"/dispatcher/*"| Disp["alert-dispatcher (:8000)"]
   Nginx -->|"/cluster-mgr/*"| CM["kubesight-cluster-mgr"]
   Nginx -->|"/aegis/*"| Aegis["aegis-bridge (可选安全研判)"]
   Nginx -->|"/auth/*"| Auth["kubesight-auth (零权限鉴权)"]
+
+  Nginx -.->|"JSON 访问日志"| Vector["Vector (Rust 边车)"]
+  Vector -->|"Gzip + Bearer Token"| Core
+  Core -->|"仅 ClusterIP 内部读写"| VL["VictoriaLogs (:9428, 14d PVC)"]
 
   Prom -->|"告警规则"| AM["Alertmanager v2"]
   AM -->|"Webhook /alert"| Disp
@@ -94,27 +98,31 @@ flowchart LR
 ```text
 kubesight/
 ├── src/                         # 前端源码 (React 19 + TypeScript + Tailwind CSS v4)
-│   ├── components/              # 仪表盘、告警中心、监控大屏、指标探索器、集群资源、安全研判、AI 对话、审批中心、多集群接入、登录页
+│   ├── components/              # 仪表盘、告警中心、监控大屏、指标探索器、日志洞察(#/logs)、集群资源、安全研判、AI 对话、审批中心、多集群接入、登录页
 │   ├── config/brand.ts          # 品牌名称、Agent 角色配置、默认简报 Prompt
-│   ├── lib/                     # kagent A2A、Prometheus/PromQL、Alertmanager/多渠道、Headlamp Proxy、多集群隔离、AegisOps、平滑曲线等
+│   ├── lib/                     # kagent A2A、Prometheus/PromQL、Log Insights BFF、Alertmanager/多渠道、Headlamp Proxy、多集群隔离、AegisOps、平滑曲线等
 │   └── types/                   # TypeScript 类型定义
-├── tests/                       # Node 单元测试 (97) + Python 后端/安全单测 (49) + Playwright E2E 巡检 (114)
+├── services/
+│   └── kubesight-core/          # 零外部依赖 Go 1.23 平台核心服务（日志写入安全网关、降噪规范化、防注入 LogsQL BFF、7 包单测）
+├── tests/                       # Node 单元测试 (106) + Python 后端/安全单测 (49) + Playwright E2E 巡检 (127)
 ├── deploy/                      # 完整 Kubernetes 部署清单与自动化脚本
+│   ├── logs/                    # Phase 1 日志底座清单（ClusterIP VictoriaLogs、kubesight-core、Vector 边车、Token 初始化、Traefik HelmChartConfig）
 │   ├── install.sh               # K3s / K8s 一键全栈部署脚本（支持无 Key 占位启动）
 │   ├── quick-sync.ps1           # Windows 开发机一键测试、构建与热同步脚本
 │   ├── kube-prom-values.yaml    # kube-prometheus-stack Helm 参数（含 Alertmanager Webhook）
 │   ├── prometheus-rules.yaml    # 业务 Pod 异常告警规则（CrashLoopBackOff / OOMKilled）
-│   ├── alert-dispatcher.yaml    # 告警派发器、Alertmanager v2 代理、6 渠道路由、模板与 Events 压缩归档
-│   ├── cluster-mgr.yaml         # 多集群 Onboarding 清单生成与凭据管理服务
+│   ├── alert-dispatcher.yaml    # 告警派发器、Alertmanager v2 代理、6 渠道路由、UTC+8 模板与 Events 压缩归档
+│   ├── cluster-mgr.yaml         # 多集群 Onboarding 清单生成（含 kubelet /metrics）与凭据管理服务
 │   ├── aegisops/                # 可选安全研判桥接服务与宿主机安装脚本
 │   ├── mcp-guard.yaml           # kagent MCP 工具调用透明代理（限流/截断/熔断/深排模式）
 │   ├── kubesight-auth.yaml      # 独立零权限鉴权微服务（含 CF-Connecting-IP 与 3/6/10 渐进锁定）
 │   ├── set-auth-credentials.sh  # 登录凭据初始化/重置脚本
 │   ├── demo-biz-sandbox.yaml    # 可选演练沙盒工作负载（biz-test/demo-biz）
 │   ├── kubesight-stack.yaml     # RBAC、3 个 SRE 智能体、UI Service 与 Traefik Ingress
-│   ├── nginx-configmap.yaml     # KubeSight 统一反向代理网关配置（含 auth_request / 安全头）
+│   ├── nginx-configmap.yaml     # KubeSight 统一反向代理网关配置（含 kubesight_json 日志、auth_request 与 /core/v1/logs/）
 │   └── kubesight-ui-deployment.yaml # 独立容器镜像部署清单（多节点生产集群推荐）
 ├── docs/
+│   ├── ARCHITECTURE_BLUEPRINT.md # Phase 1+ 平台演进与日志洞察正式架构蓝图
 │   └── DEPLOYMENT.md            # 完整部署与运维指南
 ├── Dockerfile                   # 多阶段前端容器镜像构建文件
 ├── .dockerignore                # Docker 构建忽略规则
@@ -168,6 +176,16 @@ npm test      # 前端单元测试（node --test tests/*.test.ts，当前 106 �
 npm run lint  # oxlint 代码检查
 npm run dev   # Vite 热更新开发服务 (http://localhost:5173)
 npm run build # tsc -b && vite build 生产构建
+```
+
+#### Go 平台核心单测（`services/kubesight-core`）
+
+零外部依赖，仅需 Go 1.23+（或 Docker `golang:1.23-alpine`）：
+
+```bash
+cd services/kubesight-core
+go vet ./...
+go test -race -count=1 ./...
 ```
 
 #### 后端服务与部署清单单测（auth / alert-dispatcher / cluster-mgr / aegis-bridge / mcp-guard）
